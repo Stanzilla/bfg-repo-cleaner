@@ -1,0 +1,51 @@
+name: CI
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: bfg-blood
+
+env:
+  BLOOD_VERSION: 0.0.28 # the toolchain in bfg-blood/package.blood
+  BFG_JAR: ${{ github.workspace }}/bfg-1.15.0.jar
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: corretto
+          java-version: 11
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Get the original BFG
+        run: |
+          curl -fsSL -o "$BFG_JAR" https://repo1.maven.org/maven2/com/madgag/bfg/1.15.0/bfg-1.15.0.jar
+          echo "dfe2885adc2916379093f02a80181200536856c9a987bf21c492e452adefef7a  $BFG_JAR" | sha256sum --check
+      - run: blood check
+      - run: blood lint
+      - run: blood build
+      - run: blood test
+      - name: Compare the expected answers with the original
+        run: |
+          java -cp "$BFG_JAR" Verdicts.java > verdicts_tests.blood
+          git diff --exit-code verdicts_tests.blood
+      - name: Compare complete runs with the original
+        run: python3 parity.py "$BFG_JAR"
