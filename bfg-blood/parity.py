@@ -9,6 +9,7 @@ import difflib
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -73,6 +74,7 @@ CASES = [
     (None, "folder named .git", "--delete-files a --no-blob-protection"),
     (CLI, "example/.git", "--strip-blobs-bigger-than 512B"),
     (None, "alternate objects", "--delete-files a --no-blob-protection"),
+    (None, "cleaned before", "-b 50B --no-blob-protection"),
     (None, "author without email", "--strict-object-checking --delete-files a --no-blob-protection"),
 ]
 
@@ -144,7 +146,7 @@ def make_repo(repo, name):
         command = ["git", "-C", str(repo), "hash-object", "-t", kind, "-w", "--stdin", "--literally"]
         return subprocess.run(command, input=raw, capture_output=True, check=True).stdout.decode().strip()
 
-    blob = bytes.fromhex(add("blob", b"text"))
+    blob = bytes.fromhex(add("blob", b"text" * 20))
     folder = bytes.fromhex(add("tree", b"100644 b\0" + blob))
     folder_name = b".git" if name == "folder named .git" else b"c"
     tree = add("tree", b"40000 " + folder_name + b"\0" + folder + b"100644 a\0" + blob)
@@ -152,6 +154,13 @@ def make_repo(repo, name):
     commit = add("commit", b"tree " + tree.encode() + b"\nauthor A" + email + b" 1 +0000\ncommitter A <a> 1 +0000\n\nm\n")
     subprocess.run(["git", "-C", str(repo), "update-ref", "refs/heads/main", commit], check=True)
     subprocess.run(["git", "-C", str(repo), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+    if name == "cleaned before":
+        # The old commits stay in the packfile, and the messages of the new commits name them.
+        child = add("commit", b"tree " + tree.encode() + b"\nparent " + commit.encode() + b"\nauthor A <a> 2 +0000\ncommitter A <a> 2 +0000\n\nRevert " + commit.encode() + b"\n")
+        subprocess.run(["git", "-C", str(repo), "update-ref", "refs/heads/main", child], check=True)
+        subprocess.run(["git", "-C", str(repo), "gc", "-q"], check=True)
+        subprocess.run([BINARY, "-b", "50B", "--no-blob-protection", str(repo)], capture_output=True, check=True)
+        shutil.rmtree(f"{repo}.bfg-report")
     if name == "alternate objects":
         (repo / "objects").rename(repo.parent / "shared")
         (repo / "objects/info").mkdir(parents=True)
