@@ -66,7 +66,14 @@ jobs:
       - name: Compare with upstream
         run: python3 parity.py ${{ matrix.program }}
       # The archive keeps the permission to run the program, which an artifact does not.
-      - run: tar -czf "../${{ matrix.name }}.tar.gz" ${{ matrix.program }}
+      - name: Pack the program with its licenses
+        run: |
+          mkdir blood-licenses
+          for file in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+            curl -fsSL -o "blood-licenses/$file" "https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/$file"
+          done
+          cp ../LICENSE ../NOTICE .
+          tar -czf "../${{ matrix.name }}.tar.gz" ${{ matrix.program }} LICENSE NOTICE blood-licenses
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ matrix.name }}.tar.gz
