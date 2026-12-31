@@ -18,6 +18,18 @@ python3 parity.py
 
 `parity.py` runs this program and the original BFG 1.15.0 on the sample repositories of [upstream](https://github.com/rtyley/bfg-repo-cleaner). It needs Git, curl and Java 11 or newer, and the first run downloads the jar and the repositories. It compares the refs, the history, the reports and the printed output. It also gives both programs input that they must refuse, and makes sure that each one gives the reason and changes no ref. The case with 10,001 commits can take two minutes, because the jar is slow on it.
 
+## Speed
+
+These are single runs on an ARM64 Mac:
+
+| Task | This port | Alternative |
+| --- | --- | --- |
+| Delete a file from 607 commits | 3 s | `git filter-branch`: 56 s |
+| `-b 50K` on 607 commits | 0.4 s | Scala version: 1.5 s |
+| `-b 50K` on 7,167 commits with a 257 MiB pack | 64 s, 90 MB of memory | Scala version: 24 s, 2.4 GB of memory |
+
+The port is slower on large repositories, because Blood's Git package opens a pack file again for each part that it reads.
+
 ## Release
 
 1. Change the version in `package.blood` and `main.blood`.
@@ -34,5 +46,5 @@ CI then runs all checks, attests the three programs and publishes them as a GitH
 - Negative sizes and counts give an error, and so does a value for an option that takes none, such as `--private=no`. The Scala version accepts them.
 - An expression that needs too many steps on a line stops the run before any ref changes.
 - The line numbers of protected dirt can differ in long changed ranges, because the diff algorithm is different.
-- A repository that The BFG processed before is pruned with `git gc`, so that case needs Git on the `PATH`.
+- A repository that The BFG processed before is pruned with `git gc`, so that case needs Git on the `PATH`. Git can then put unused blobs in a packfile, and `--strip-biggest-blobs` counts them.
 - Repositories with SHA-256 ids are refused with a clear message.
