@@ -16,7 +16,7 @@ python3 parity.py path/to/bfg-1.15.0.jar
 
 `blood test` includes a proof for each validation of the options, the expressions and the strict object checks. A proof gives the validation every list of words up to a fixed length, and compares each answer with the answer of the original. The proof does not cover longer inputs or other words. The words and the answers are in `verdicts_tests.blood`. To write that file again, run `java -cp path/to/bfg-1.15.0.jar Verdicts.java > verdicts_tests.blood`.
 
-`parity.py` runs this program and a released BFG jar on the sample repositories of the Scala tests. It compares the refs, the history, the reports and the printed output. It also gives both programs input that they must refuse, and makes sure that each one gives the reason and changes no ref. The case with 10,001 commits can take two minutes, because the jar is slow on it.
+`parity.py` runs this program and a released BFG jar on the repositories in `sample-repos`. It compares the refs, the history, the reports and the printed output. It also gives both programs input that they must refuse, and makes sure that each one gives the reason and changes no ref. The case with 10,001 commits can take two minutes, because the jar is slow on it.
 
 ## Differences from the Scala version
 
