@@ -18,7 +18,6 @@ defaults:
     working-directory: bfg-blood
 
 env:
-  BLOOD_VERSION: 0.0.28 # the toolchain in bfg-blood/package.blood
   BFG_JAR: ${{ github.workspace }}/bfg-1.15.0.jar
 
 jobs:
@@ -31,10 +30,9 @@ jobs:
         with:
           distribution: corretto
           java-version: 11
-      - name: Install Blood
-        run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+        with:
+          working-directory: bfg-blood
       - name: Get the original BFG
         run: |
           curl -fsSL -o "$BFG_JAR" https://repo1.maven.org/maven2/com/madgag/bfg/1.15.0/bfg-1.15.0.jar
