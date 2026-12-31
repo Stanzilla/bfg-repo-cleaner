@@ -1,0 +1,79 @@
+/// How commit and tag text is decoded and encoded again. This follows JGit, so rewritten objects get
+/// the ids that the Java BFG gives them.
+namespace bfg
+
+/// An error that ends the run. `why` is shown to the user.
+pub struct Stop { pub why: str }
+
+pub enum Codec {
+    Utf8
+    Latin1
+    Ascii
+    /// A charset that this program does not transcode. Its bytes are kept as they are.
+    Opaque { name: str }
+}
+
+pub fn latin1_to_str(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + raw.len() / 8)
+    for b in raw {
+        if b < 0x80 { out.push_byte(b) } else {
+            out.push_byte(0xC0 | (b >> 6))
+            out.push_byte(0x80 | (b & 0x3F))
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Encodes `text` one byte per character. A character above `max` becomes `?`, as in Java.
+pub fn str_to_single_bytes(text: str, max: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    for c in text.chars() {
+        let u: u32 = c
+        out.push(if u <= max { u.to_u8() } else { '?' })
+    }
+    out
+}
+
+/// Decodes as UTF-8, or as ISO-8859-1 when the bytes are not valid UTF-8.
+pub fn decode_guess(raw: [u8]) -> str {
+    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => latin1_to_str(raw) }
+}
+
+pub fn Codec.decode(c: Codec, raw: [u8]) -> str {
+    if c is .Opaque { .. } { latin1_to_str(raw) } else { decode_guess(raw) }
+}
+
+pub fn Codec.encode(c: Codec, text: str) -> Vec<u8> {
+    match c {
+        .Utf8 => std.bytes.of_str(text)
+        .Ascii => str_to_single_bytes(text, 0x7F)
+        .Latin1 | .Opaque { .. } => str_to_single_bytes(text, 0xFF)
+    }
+}
+
+/// The codec for the value of an `encoding` header.
+pub fn codec_named(name: str) -> Codec {
+    let wanted = name.trim()
+    if std.text.eq_ignore_ascii_case(wanted, "latin-1") || std.text.eq_ignore_ascii_case(wanted, "iso-latin-1") { return .Latin1 }
+    for line in CHARSETS.lines() {
+        let names = line.split(" ")
+        if names.any({ n => std.text.eq_ignore_ascii_case(n, wanted) }) {
+            return match names[0] {
+                "UTF-8" => Codec.Utf8
+                "ISO-8859-1" => Codec.Latin1
+                "US-ASCII" => Codec.Ascii
+                other => Codec.Opaque { name: other.clone() }
+            }
+        }
+    }
+    .Utf8
+}
+
+pub fn Codec.header(c: Codec) -> Option<str> {
+    match c {
+        .Utf8 => .None
+        .Latin1 => .Some("ISO-8859-1")
+        .Ascii => .Some("US-ASCII")
+        .Opaque { name } => .Some(name.clone())
+    }
+}

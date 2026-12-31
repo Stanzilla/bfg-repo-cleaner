@@ -1,0 +1,286 @@
+/// The command line of The BFG Repo-Cleaner.
+namespace bfg
+
+const VERSION: str = "1.15.1"
+
+/// The options as the user gave them, with their values checked.
+pub struct Options {
+    pub path: Option<str> = .None
+    pub bigger_than: Option<u64> = .None
+    pub biggest: Option<u64> = .None
+    pub ids_file: Option<str> = .None
+    pub delete_files: Option<Matcher> = .None
+    pub delete_folders: Option<Matcher> = .None
+    pub lfs: Option<str> = .None
+    pub replace_text: Option<str> = .None
+    pub filters: Vec<ContentFilter> = []
+    pub size_threshold: u64 = 1_048_576
+    pub protect: Vec<str> = ["HEAD"]
+    pub strict: bool = false
+    pub private_data: bool = false
+    pub prefer_folder: Option<bool> = .None
+    pub version: bool = false
+}
+
+pub fn parse_options(args: Vec<str>) -> Options fails { Stop } {
+    let o = Options {}
+    let used: std.Set<str> = std.Set.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !arg.starts_with("-") {
+            if o.path is .Some(_) { fail Stop { why: "Unknown argument '$arg'" } }
+            o.path = .Some(arg)
+            continue
+        }
+        let equals = arg.find("=") ?? arg.len()
+        let name = arg[0..equals].clone()
+        if !used.insert(name.clone()) { fail Stop { why: "Option $name is given more than once" } }
+        match arg {
+            "--version" => { o.version = true; continue }
+            "--no-blob-protection" => { o.protect = []; continue }
+            "--strict-object-checking" => { o.strict = true; continue }
+            "--private" => { o.private_data = true; continue }
+            _ => {}
+        }
+        match name {
+            "--strip-blobs-bigger-than" | "-b" | "--strip-biggest-blobs" | "-B" | "--strip-blobs-with-ids" | "-bi" | "--delete-files" | "-D"
+                | "--delete-folders" | "--convert-to-git-lfs" | "--replace-text" | "-rt" | "--filter-content-including" | "-fi"
+                | "--filter-content-excluding" | "-fe" | "--filter-content-size-threshold" | "-fs" | "--protect-blobs-from" | "-p"
+                | "--massive-non-file-objects-sized-up-to" | "--fix-filename-duplicates-preferring" => {}
+            _ => fail Stop { why: "Unknown option $arg" }
+        }
+        let value = ""
+        if equals < arg.len() { value = arg[equals + 1..arg.len()].clone() } else {
+            if i == args.len() { fail Stop { why: "Missing value after $arg" } }
+            value = args[i].clone()
+            i += 1
+        }
+        match name {
+            "--strip-blobs-bigger-than" | "-b" => { o.bigger_than = .Some(parse_size(value)?) }
+            "--strip-biggest-blobs" | "-B" => {
+                let count = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => std.u64.MAX }
+                if count > 2_147_483_647 { fail Stop { why: "Option $name expects a number, but it has '$value'" } }
+                o.biggest = .Some(count)
+            }
+            "--strip-blobs-with-ids" | "-bi" => { o.ids_file = .Some(value) }
+            "--delete-files" | "-D" => { o.delete_files = .Some(name_matcher(value)?) }
+            "--delete-folders" => { o.delete_folders = .Some(name_matcher(value)?) }
+            "--convert-to-git-lfs" => { o.lfs = .Some(value) }
+            "--replace-text" | "-rt" => { o.replace_text = .Some(value) }
+            "--filter-content-including" | "-fi" => o.filters.push(ContentFilter { kind: .Include, files: name_matcher(value)? })
+            "--filter-content-excluding" | "-fe" => o.filters.push(ContentFilter { kind: .Exclude, files: name_matcher(value)? })
+            "--filter-content-size-threshold" | "-fs" => { o.size_threshold = parse_size(value)? }
+            "--protect-blobs-from" | "-p" => { o.protect = value.split(",").filter { r => !r.is_empty() } }
+            "--fix-filename-duplicates-preferring" => {
+                o.prefer_folder = .Some(match std.text.ascii_lower_str(value) {
+                    "tree" | "folder" => true
+                    "blob" | "file" => false
+                    _ => fail Stop { why: "'$value' should be 'tree' or 'blob'" }
+                })
+            }
+            // Objects of every size are read in full, so this option needs no action.
+            _ => { let _ = parse_size(value)? }
+        }
+    }
+    o
+}
+
+priv fn parse_id(line: str) -> Option<git.Oid> { if line.trim().len() == 40 { git.Oid.try_from_hex(line.trim()) } else { .None } }
+
+priv fn read_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: failed, kind } => fail io_stop("read", failed, kind)
+        std.Malformed { at } => fail Stop { why: "'$path' is not UTF-8 text: the byte at position $at is not valid" }
+    }
+    text.lines()
+}
+
+priv fn find_large_blobs(mut db: Db, o: Options) -> std.Set<git.Oid> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    let ids: std.Set<git.Oid> = std.Set.new()
+    if o.bigger_than is .None && o.biggest is .None { return ids }
+    let timer = std.time.Timer.start()
+    let blobs = db.biggest_blobs()?
+    say("Scanning packfile for large blobs completed in ${grouped(timer.elapsed_ms())} ms.")?
+    let total: u64 = 0
+    let sizes: Vec<u64> = []
+    for i in 0..blobs.len() {
+        let b = blobs[i]
+        if (if o.bigger_than is .Some(limit) { b.size > limit } else { false }) || i < (o.biggest ?? 0) {
+            if ids.insert(b.id) {
+                total += b.size
+                sizes.push(b.size)
+            }
+        }
+    }
+    if sizes.is_empty() {
+        say("Warning : no large blobs matching criteria found in packfiles - does the repo need to be packed?")?
+    } else {
+        say("Found ${sizes.len()} blob ids for large blobs - biggest=${sizes[0]} smallest=${sizes[sizes.len() - 1]}")?
+        say("Total size (unpacked)=$total")?
+    }
+    ids
+}
+
+priv fn make_rules(mut db: Db, move o: Options) -> Rules needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    let strip_ids: std.Set<git.Oid> = std.Set.new()
+    if o.ids_file is .Some(file) {
+        for line in read_lines(file)? {
+            if line.trim().is_empty() { continue }
+            let .Some(id) = parse_id(line) else { fail Stop { why: "'$line' in $file is not an object id" } }
+            let _ = strip_ids.insert(id)
+        }
+    }
+    let text: Option<TextRules> = .None
+    if o.replace_text is .Some(file) {
+        let replacements: Vec<Replacement> = []
+        for line in read_lines(file)? { if !line.trim().is_empty() { replacements.push(parse_replacement_line(line)?) } }
+        if !replacements.is_empty() { text = .Some(TextRules { replacements, filters: std.mem.take(mut o.filters), size_threshold: o.size_threshold }) }
+    }
+    let lfs: Option<Lfs> = .None
+    if o.lfs is .Some(glob) { lfs = .Some(Lfs { glob: glob.clone(), files: name_matcher("glob:$glob")? }) }
+    let large_blobs = find_large_blobs(mut db, o)?
+    let private_data = o.private_data || o.delete_files is .Some(_) || o.delete_folders is .Some(_) || text is .Some(_)
+    Rules {
+        strip_ids, large_blobs, private_data, text, lfs,
+        delete_files: std.mem.take(mut o.delete_files), delete_folders: std.mem.take(mut o.delete_folders),
+        prefer_folder: o.prefer_folder, strict: o.strict,
+    }
+}
+
+priv fn find_protected(mut db: Db, revisions: Vec<str>) -> Vec<Protected> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<Protected> = []
+    for revision in revisions {
+        let .Some(id) = db.resolve(revision)? else { fail Stop { why: "Couldn't find '$revision' in ${db.top_dir()} - are you sure that exists?" } }
+        let known = false
+        for i in 0..out.len() {
+            if out[i].id == id {
+                known = true
+                if !out[i].revisions.contains(revision) { out[i].revisions.push(revision.clone()) }
+            }
+        }
+        if known { continue }
+        let (content, kind) = db.peel(id)?
+        if kind is .Commit {
+            let raw = db.read(content)?.data
+            content = db.tree_of(content, raw)?
+        }
+        out.push(Protected { id, kind: db.header(id)?.kind, content, is_tree: !(kind is .Blob), revisions: [revision.clone()] })
+    }
+    out
+}
+
+priv fn collect_files(mut db: Db, tree: git.Oid, mut seen: std.Set<git.Oid>, mut files: std.Set<git.Oid>) needs { std.sys.Fs } fails { Stop } {
+    if !seen.insert(tree) { return }
+    let raw = db.read(tree)?.data
+    for e in parse_tree(raw) catch { e => fail unreadable(tree, e) } {
+        if e.is_tree() { collect_files(mut db, e.id, mut seen, mut files)? } else { let _ = files.insert(e.id) }
+    }
+}
+
+priv fn was_processed_before(mut db: Db, refs: Vec<RefTip>) -> bool needs { std.sys.Fs } fails { Stop } {
+    for r in refs {
+        let object = db.read(r.id)?
+        if !(object.kind is .Commit) { continue }
+        let keys = footer_keys(codec_of(object.data).decode(object.data[message_start(object.data)..object.data.len()]))
+        if keys.contains(FORMER_ID) { return true }
+    }
+    false
+}
+
+priv fn clean_history(mut db: Db, rules: Rules, refs: Vec<RefTip>, protected: Vec<Protected>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    say_refs(mut db, refs)?
+    let dir = report_dir(db)?
+    say_protection(mut db, rules, protected, dir)?
+
+    let tips: Vec<git.Oid> = []
+    for r in refs {
+        let (id, kind) = db.peel(r.id)?
+        if kind is .Commit { tips.push(id) }
+    }
+    let commits = commits_oldest_first(mut db, tips)?
+    say(title("Cleaning"))?
+    say("Found ${commits.len()} commits")?
+    let timer = std.time.Timer.start()
+    let trees: Vec<git.Oid> = []
+    for p in protected { if p.is_tree { trees.push(p.content) } }
+    let cleaner = Cleaner.new(trees)
+    for id in commits { let _ = cleaner.clean(mut db, rules, id)? }
+    say("Cleaning commits completed in ${grouped(timer.elapsed_ms())} ms.")?
+
+    let updates: Vec<(RefTip, git.Oid)> = []
+    let rows: Vec<Vec<str>> = []
+    for r in refs {
+        if r.symbolic { continue }
+        let id = cleaner.clean(mut db, rules, r.id)?
+        if id == r.id { continue }
+        rows.push([r.name.clone(), r.id.short_hex(8), id.short_hex(8)])
+        updates.push((RefTip { name: r.name.clone(), id: r.id, symbolic: false }, id))
+    }
+    if updates.is_empty() { return say("\nBFG aborting: No refs to update - no dirty commits found??\n")? }
+    say(title("Updating ${plural(updates.len(), "Ref")}"))?
+    say(format_table(["Ref", "Before", "After"], rows))?
+    let ref_timer = std.time.Timer.start()
+    for (r, id) in updates { db.update_ref(r.name, r.id, id)? }
+    say("...Ref update completed in ${grouped(ref_timer.elapsed_ms())} ms.")?
+    say_results(mut db, cleaner, commits, dir)?
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { Stop } {
+    let usage = "bfg $VERSION\n$USAGE"
+    if args.is_empty() { return say(usage)? }
+    let o = parse_options(args)?
+    if o.version { return say("bfg $VERSION")? }
+    let path = o.path ?? "."
+    let .Some(git_dir) = resolve_git_dir(path) else {
+        say(usage)?
+        fail Stop { why: "Aborting : $path is not a valid Git repository." }
+    }
+    say("\nUsing repo : $git_dir\n")?
+    let db = open_db(git_dir)?
+    let refs = db.refs()?
+    if refs.is_empty() { fail Stop { why: "Can't find any refs in repo at $git_dir" } }
+    if was_processed_before(mut db, refs)? {
+        say("\nThis repo has been processed by The BFG before! Will prune repo before proceeding - to avoid unnecessary cleaning work on unused objects...")?
+        let gc = std.sys.command("git")
+        for a in ["-C", git_dir.clone(), "gc", "--quiet"] { std.sys.arg(mut gc, a) }
+        let _ = std.sys.Process.run(gc) catch {
+            std.sys.IoError { path: failed, kind } => fail io_stop("run", failed, kind)
+            std.sys.Nonzero { output } => fail Stop { why: "git gc failed: ${output.stderr}" }
+        }
+        say("Completed prune of old objects - will now proceed with the main job!\n")?
+        db = open_db(git_dir)?
+    }
+    let revisions = std.mem.take(mut o.protect)
+    let rules = make_rules(mut db, move o)?
+    let no_work = rules.strip_ids.is_empty() && rules.large_blobs.is_empty() && rules.delete_files is .None && rules.delete_folders is .None
+        && rules.text is .None && rules.lfs is .None && rules.prefer_folder is .None
+    if no_work {
+        say(usage)?
+        fail Stop { why: "Please specify tasks for The BFG" }
+    }
+    let protected = find_protected(mut db, revisions)?
+    let seen: std.Set<git.Oid> = std.Set.new()
+    let fixed: std.Set<git.Oid> = std.Set.new()
+    for p in protected {
+        let _ = fixed.insert(p.content)
+        if p.is_tree { collect_files(mut db, p.content, mut seen, mut fixed)? }
+    }
+    say("Found ${fixed.len()} objects to protect")?
+    clean_history(mut db, rules, refs, protected)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            Stop { why } => {
+                std.sys.Stdio.eprintln("Error: $why")
+                1
+            }
+        }
+    }
+}

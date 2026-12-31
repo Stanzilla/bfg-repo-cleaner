@@ -1,0 +1,301 @@
+/// Raw Git objects. `pkg/git` refuses some malformed objects that BFG exists to repair, for example a
+/// tree with a `.git` folder, so this file has its own tolerant parsers.
+namespace bfg
+
+pub const EMPTY_TREE: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+pub const MODE_TREE: u32 = 0x4000
+pub const MODE_FILE: u32 = 0x81A4
+pub const MODE_EXECUTABLE: u32 = 0x81ED
+pub const MODE_SYMLINK: u32 = 0xA000
+pub const MODE_GITLINK: u32 = 0xE000
+
+@derive(Eq)
+pub struct Entry {
+    pub mode: u32
+    pub name: Vec<u8>
+    pub id: git.Oid
+}
+
+pub fn Entry.is_tree(e: Entry) -> bool { e.mode == MODE_TREE }
+pub fn Entry.is_blob(e: Entry) -> bool { e.mode == MODE_FILE || e.mode == MODE_EXECUTABLE || e.mode == MODE_SYMLINK }
+
+priv fn canonical_mode(bits: u32) -> u32 {
+    match bits & 0xF000 {
+        0x4000 => MODE_TREE
+        0x8000 => if bits & 0x49 != 0 { MODE_EXECUTABLE } else { MODE_FILE }
+        0xA000 => MODE_SYMLINK
+        0xE000 => MODE_GITLINK
+        _ => bits
+    }
+}
+
+pub fn parse_tree(raw: [u8]) -> Vec<Entry> fails { git.Error } {
+    let out: Vec<Entry> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let mode: u32 = 0
+        let start = at
+        while at < raw.len() && raw[at] >= '0' && raw[at] <= '7' {
+            mode = (mode << 3) | (raw[at] - '0').to_u32()
+            at += 1
+        }
+        if at == start || at - start > 7 || at >= raw.len() || raw[at] != ' ' { fail git.Error.BadObject { at } }
+        let nul = std.bytes.find_byte(raw, at + 1, raw.len(), 0)
+        if nul + 21 > raw.len() { fail git.Error.BadObject { at: nul } }
+        out.push(Entry {
+            mode: canonical_mode(mode),
+            name: raw[at + 1..nul].to_vec(),
+            id: git.Oid.from_bytes(.Sha1, raw[nul + 1..nul + 21])?,
+        })
+        at = nul + 21
+    }
+    out
+}
+
+/// Git's tree order: a folder sorts as if its name ends in `/`.
+pub fn tree_order(a: Entry, b: Entry) -> Ordering {
+    let n = std.num.min(a.name.len(), b.name.len())
+    for i in 0..n {
+        if a.name[i] != b.name[i] { return a.name[i].cmp(b.name[i]) }
+    }
+    let ca: u8 = if a.name.len() > n { a.name[n] } else if a.is_tree() { '/' } else { 0 }
+    let cb: u8 = if b.name.len() > n { b.name[n] } else if b.is_tree() { '/' } else { 0 }
+    ca.cmp(cb)
+}
+
+pub fn format_tree(entries: Vec<Entry>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(entries.len() * 40)
+    for e in entries {
+        let digits: Vec<u8> = []
+        let m = e.mode
+        while m > 0 {
+            digits.push('0' + (m & 7).to_u8())
+            m = m >> 3
+        }
+        digits.reverse()
+        out.push_bytes(digits)
+        out.push_byte(' ')
+        out.push_bytes(e.name)
+        out.push_byte(0)
+        for i in 0..20u64 { out.push_byte(e.id.byte(i)) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The start of the value of the first `key` header, or `.None`. Headers end at the first empty line.
+pub fn header_at(raw: [u8], key: str) -> Option<u64> {
+    let at: u64 = 0
+    while at < raw.len() && raw[at] != '\n' {
+        let nl = std.bytes.find_byte(raw, at, raw.len(), '\n')
+        let value = at + key.len() + 1
+        if value <= nl && raw[value - 1] == ' ' && std.bytes.eq(raw[at..value - 1], key) { return .Some(value) }
+        at = nl + 1
+    }
+    .None
+}
+
+priv fn line_end(raw: [u8], at: u64) -> u64 { std.bytes.find_byte(raw, at, raw.len(), '\n') }
+
+pub fn header_id(raw: [u8], key: str) -> git.Oid fails { git.Error } {
+    let .Some(at) = header_at(raw, key) else { fail git.Error.BadObject { at: 0 } }
+    git.Oid.from_hex(raw[at..line_end(raw, at)])?
+}
+
+pub fn parent_ids(raw: [u8]) -> Vec<git.Oid> fails { git.Error } {
+    let out: Vec<git.Oid> = []
+    let at = line_end(raw, 0) + 1
+    while at + 7 <= raw.len() && std.bytes.eq(raw[at..at + 7], "parent ") {
+        let nl = line_end(raw, at)
+        out.push(git.Oid.from_hex(raw[at + 7..nl])?)
+        at = nl + 1
+    }
+    out
+}
+
+pub fn message_start(raw: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < raw.len() && raw[at] != '\n' { at = line_end(raw, at) + 1 }
+    std.num.min(at + 1, raw.len())
+}
+
+pub fn codec_of(raw: [u8]) -> Codec {
+    let .Some(at) = header_at(raw, "encoding") else { return .Utf8 }
+    codec_named(decode_guess(raw[at..line_end(raw, at)]))
+}
+
+pub fn commit_time(raw: [u8]) -> i64 {
+    let .Some(at) = header_at(raw, "committer") else { return 0 }
+    parse_number(raw, std.bytes.find_byte(raw, at, line_end(raw, at), '>') + 1)
+}
+
+priv fn parse_number(raw: [u8], from: u64) -> i64 {
+    let at = from
+    while at < raw.len() && raw[at] == ' ' { at += 1 }
+    if at >= raw.len() { return 0 }
+    let negative = raw[at] == '-'
+    if negative || raw[at] == '+' { at += 1 }
+    let n: i64 = 0
+    while at < raw.len() && raw[at] >= '0' && raw[at] <= '9' {
+        n = n.wrapping_mul(10).wrapping_add((raw[at] - '0').to_i64())
+        at += 1
+    }
+    if negative { 0i64.wrapping_sub(n) } else { n }
+}
+
+/// The position after the next `stop` or line feed.
+priv fn after(raw: [u8], from: u64, stop: u8) -> u64 {
+    let at = from
+    while at < raw.len() {
+        at += 1
+        if raw[at - 1] == stop || raw[at - 1] == '\n' { return at }
+    }
+    at
+}
+
+/// One more than the last space at or before `last`, after trailing spaces. `0` when there is none.
+priv fn after_last_space(raw: [u8], end: u64) -> u64 {
+    let n = end
+    while n > 0 && raw[n - 1] == ' ' { n -= 1 }
+    while n > 0 && raw[n - 1] != ' ' { n -= 1 }
+    n
+}
+
+priv fn push_sanitized(mut out: str, text: str) {
+    let lo: u64 = 0
+    let hi = text.len()
+    while lo < hi && text.byte(lo) <= ' ' { lo += 1 }
+    while hi > lo && text.byte(hi - 1) <= ' ' { hi -= 1 }
+    for c in text[lo..hi].chars() {
+        if c != '\n' && c != '<' && c != '>' { out.push_char(c) }
+    }
+}
+
+/// The identity at `from`, written in the normal form that JGit gives it. `.None` when it has no email.
+pub fn identity(raw: [u8], from: u64, codec: Codec) -> Option<str> {
+    let email = after(raw, from, '<')
+    let email_end = after(raw, email, '>')
+    if email >= raw.len() || raw[email] == '\n' || (email_end + 1 >= raw.len() && raw[email_end - 1] != '>') { return .None }
+    let name_end = if email >= from + 2 && raw[email - 2] == ' ' { email - 2 } else { email - 1 }
+    let when: i64 = 0
+    let zone: i64 = 0
+    let zone_at = after_last_space(raw, after(raw, email_end - 1, '\n') - 1)
+    if zone_at > email_end {
+        let when_at = std.num.max(email_end, after_last_space(raw, zone_at))
+        if when_at + 1 < zone_at {
+            when = parse_number(raw, when_at)
+            zone = parse_number(raw, zone_at)
+        }
+    }
+    let out = ""
+    push_sanitized(mut out, codec.decode(raw[from..name_end]))
+    out.push(" <")
+    push_sanitized(mut out, codec.decode(raw[email..email_end - 1]))
+    out.push("> ")
+    out.push_i64(when)
+    out.push(if zone < 0 { " -" } else { " +" })
+    let size = if zone < 0 { 0 - zone } else { zone }
+    let minutes = size / 100 * 60 + size % 100
+    for part in [minutes / 60, minutes % 60] {
+        if part < 10 { out.push("0") }
+        out.push_i64(part)
+    }
+    .Some(out)
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, key: str, value: [u8]) {
+    out.push_str(key)
+    out.push_byte(' ')
+    out.push_bytes(value)
+    out.push_byte('\n')
+}
+
+/// `raw` with a new tree, parents and message. Extra headers, such as signatures, are dropped because
+/// they do not apply to the new commit.
+pub fn rewrite_commit(raw: [u8], tree: git.Oid, parents: Vec<git.Oid>, message: str, codec: Codec) -> Vec<u8> fails { git.Error } {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 64)
+    push_header(mut out, "tree", tree.to_hex())
+    for p in parents { push_header(mut out, "parent", p.to_hex()) }
+    for key in ["author", "committer"] {
+        let .Some(at) = header_at(raw, key) else { fail git.Error.BadObject { at: 0 } }
+        if identity(raw, at, codec) is .Some(who) { push_header(mut out, key, codec.encode(who)) } else {
+            push_header(mut out, key, raw[at..line_end(raw, at)])
+        }
+    }
+    if codec.header() is .Some(name) { push_header(mut out, "encoding", name) }
+    out.push_byte('\n')
+    out.push_bytes(codec.encode(message))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The message of a tag, without its signature.
+pub fn tag_message(raw: [u8]) -> str {
+    let start = message_start(raw)
+    let end = raw.len()
+    let at = start
+    while at < raw.len() {
+        let nl = line_end(raw, at)
+        if raw.len() - at >= 29 && std.bytes.eq(raw[at..at + 29], "-----BEGIN PGP SIGNATURE-----") { end = at }
+        at = nl + 1
+    }
+    codec_of(raw).decode(raw[start..end])
+}
+
+pub fn rewrite_tag(raw: [u8], target: git.Oid, message: str) -> Vec<u8> fails { git.Error } {
+    let .Some(kind) = header_at(raw, "type") else { fail git.Error.BadObject { at: 0 } }
+    let .Some(name) = header_at(raw, "tag") else { fail git.Error.BadObject { at: 0 } }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    push_header(mut out, "object", target.to_hex())
+    push_header(mut out, "type", raw[kind..line_end(raw, kind)])
+    push_header(mut out, "tag", decode_guess(raw[name..line_end(raw, name)]))
+    if header_at(raw, "tagger") is .Some(at) {
+        if identity(raw, at, codec_of(raw)) is .Some(who) { push_header(mut out, "tagger", who) }
+    }
+    out.push_byte('\n')
+    out.push_str(message)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub const FORMER_ID: str = "Former-commit-id"
+
+/// The `Key: value` lines in the last paragraph of `message`.
+pub fn footer_keys(message: str) -> Vec<str> {
+    let last = message.rfind("\n\n") ?? 0
+    let out: Vec<str> = []
+    for line in message[last..message.len()].lines() {
+        let n: u64 = 0
+        while n < line.len() && (std.text.is_ascii_alpha(line.byte(n)) || std.text.is_ascii_digit(line.byte(n)) || line.byte(n) == '-') { n += 1 }
+        if n > 0 && n < line.len() && line.byte(n) == ':' { out.push(line[0..n].clone()) }
+    }
+    out
+}
+
+pub fn add_former_id(message: str, id: git.Oid) -> str {
+    "$message\n${if footer_keys(message).is_empty() { "\n" } else { "" }}$FORMER_ID: ${id.to_hex()}"
+}
+
+priv fn word_before(text: str, at: u64) -> bool {
+    if at == 0 { return false }
+    let i = at - 1
+    while !text.is_char_boundary(i) { i -= 1 }
+    word_at(text, i)
+}
+
+priv fn word_at(text: str, at: u64) -> bool {
+    if at >= text.len() { return false }
+    text.byte(at) == '_' || std.text.is_alphanumeric(std.text.decode_char(text, at).c)
+}
+
+/// The byte ranges of the words in `message` that can be object ids: 10 to 40 hex digits.
+pub fn id_words(message: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < message.len() {
+        if !std.text.is_ascii_hexdigit(message.byte(at)) { at += 1; continue }
+        let end = at + 1
+        while end < message.len() && std.text.is_ascii_hexdigit(message.byte(end)) { end += 1 }
+        if end - at >= 10 && end - at <= 40 && !word_before(message, at) && !word_at(message, end) { out.push((at, end)) }
+        at = end
+    }
+    out
+}

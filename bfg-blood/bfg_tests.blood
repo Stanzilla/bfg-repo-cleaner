@@ -1,0 +1,167 @@
+namespace bfg
+
+test "regular expressions replace text as Java does" {
+    // The expected values are the output of `Matcher.replaceAll` in Java 11.
+    let cases: Vec<(str, str, str, str)> = [
+        ("a*", "X", "baac", "XbXXcX"),
+        ("(\\w+) (\\w+)", "$$2 $$1", "one two\n", "two one\n"),
+        ("\\w+", "W", "\u{E9}t\u{E9} 1", "\u{E9}W\u{E9} W"),
+        ("\\d", "#", "\u{663} 5", "\u{663} #"),
+        ("\\s", "_", "a\u{A0}b c\u{B}", "a\u{A0}b_c_"),
+        ("\\D", "x", "1\u{663}2", "1x2"),
+        ("[^\\d]", "x", "1\u{663}2", "1x2"),
+        ("[\\W]", "x", "a\u{E9}_", "ax_"),
+        (".", "x", "ab\u{85}\r\n", "xx\u{85}\r\n"),
+        ("(?s).", "x", "ab\r\n", "xxxx"),
+        ("a.b", "x", "a\nb", "a\nb"),
+        ("o$$", "0", "foo\r\n", "fo0\r\n"),
+        ("o$$", "0", "foo\r", "fo0\r"),
+        ("o$$", "0", "foo\n\n", "foo\n\n"),
+        ("\\s$$", "", "foo \n", "foo"),
+        ("$$", "E", "foo\n", "fooE\nE"),
+        ("o\\Z", "0", "foo\n", "fo0\n"),
+        ("o\\z", "0", "foo\n", "foo\n"),
+        ("(?m)^", "> ", "a\rb\r\n", "> a\r> b\r\n"),
+        ("(?m)$$", "<", "a\rb\r\n", "a<\rb<\r\n<"),
+        ("(?m:a$$)|b$$", "x", "a\rb\n", "x\rx\n"),
+        ("(?i)KEY=\\S+", "k", "key=1 Key=2", "k k"),
+        ("((?i)a)A", "x", "AA aA aa", "x x aa"),
+        ("\\Qa.b\\E+", "x", "a.bbb a_b", "x a_b"),
+        ("\\p{Alpha}+", "x", "ab\u{E9}c", "x\u{E9}x"),
+        ("\\P{Alpha}+", "x", "ab\u{E9} c", "abxc"),
+        ("[\\p{Punct}]", "x", "a-b_c", "axbxc"),
+        ("\\p{L}+", "x", "ab\u{E9}c1", "x1"),
+        ("(?<k>\\w+)=(?<v>\\w+)", "$${v}=$${k}", "a=b", "b=a"),
+        ("(a)|b", "[$$1]", "ab", "[a][]"),
+        ("(a)", "$$10", "a", "a0"),
+        ("a", "\\$$1\\\\", "a", "$$1\\"),
+        ("\\u0041", "x", "ABA", "xBx"),
+        ("a++b", "x", "aab", "x"),
+        ("(?<=x)a", "y", "xa a", "xy a"),
+        ("(\\w)\\1", "2", "aabbc", "22c"),
+        ("(\\w)\\11", "2", "aa1b\u{9}", "2b\u{9}"),
+        ("[a-c&]+", "x", "ab&d", "xd"),
+        ("x{2,}", "y", "x xx xxx", "x y y"),
+        ("\\b", "|", "a \u{E9}b", "|a| |\u{E9}b|"),
+        ("[]a]", "x", "]ab", "xxb"),
+        ("\\R", "n", "a\r\nb", "anb"),
+        ("\\h", "_", "a\u{A0}\tb", "a__b"),
+    ]
+    let wrong: Vec<str> = []
+    for (expression, replacement, text, expected) in cases {
+        let actual = parse_replacement_line("regex:$expression==>$replacement")?.apply(text)?
+        if actual != expected { wrong.push("$expression on $text gives $actual, not $expected") }
+    }
+    assert wrong == []
+}
+
+test "expressions that would act differently from Java are refused" {
+    let wrong: Vec<str> = []
+    for expression in ["[a[b]]", "[a-z&&[^b]]", "(?x)a b", "(?u)a", "(a", "a)", "[a", "a\\", "\\u12", "[\\P{Alpha}]", ""] {
+        let refused = try { let _ = parse_replacement_line("regex:$expression")?; false } catch { Stop { .. } => true }
+        if !refused { wrong.push("$expression") }
+    }
+    for replacement in ["$$2", "$$", "$${name}", "\\"] {
+        let refused = try { let _ = parse_replacement_line("regex:(a)==>$replacement")?; false } catch { Stop { .. } => true }
+        if !refused { wrong.push("$replacement") }
+    }
+    assert wrong == []
+}
+
+test "a replacement line has a type, an expression and a replacement" {
+    assert parse_replacement_line("p.ss")?.apply("p.ss pass")? == "***REMOVED*** pass"
+    assert parse_replacement_line("a$$1==>$$1\\")?.apply("a$$1")? == "$$1\\"
+    assert parse_replacement_line("a==>")?.apply("banana")? == "bnn"
+    assert parse_replacement_line("==>==>x")?.apply("a==>b")? == "axb"
+    assert try { let _ = parse_replacement_line("glob:[/]")?; false } catch { Stop { .. } => true }
+    assert parse_replacement_line("glob:pass*")?.apply("password=1\n")? == "***REMOVED***"
+    assert parse_replacement_line("glob:pass*")?.apply("my password\n")? == "my password\n"
+}
+
+test "text keeps its line breaks, and each line is matched alone" {
+    let rules: Vec<Replacement> = [parse_replacement_line("regex:b.*$$==>X")?, parse_replacement_line("a==>A")?]
+    assert replace_text(rules, "ab1\r\nb2\n\nc")? == Option.Some("AX\r\nX\n\nc")
+    assert replace_text(rules, "")? is .None
+    assert replace_text(rules, "x\ny")? is .None
+}
+
+test "globs match complete names" {
+    let wrong: Vec<str> = []
+    let cases: Vec<(str, str, bool)> = [
+        ("*.txt", "a.txt", true), ("*.txt", "a.txt.gz", false), ("*.{txt,log}", "b.log", true), ("*.{txt,log}", "b.png", false),
+        ("?.a", "é.a", true), ("?.a", "ab.a", false), ("[a-c]x", "bx", true), ("[!a-c]x", "bx", false), ("[!a-c]x", "dx", true),
+        ("a+b(1)", "a+b(1)", true), ("\\*", "*", true), ("\\*", "a", false), ("[-a]", "-", true), (".git", ".git", true), (".git", "xgit", false),
+        ("literal:*", "*", true), ("literal:*", "a", false), ("regex:a|ab", "ab", true), ("regex:a", "ab", false),
+    ]
+    for (expression, name, expected) in cases { if name_matcher(expression)?.matches(name)? != expected { wrong.push("$expression on $name") } }
+    for expression in ["a/b", "{a", "{a,{b}}", "[a", "[c-a]", "a\\"] {
+        let refused = try { let _ = name_matcher(expression)?; false } catch { Stop { .. } => true }
+        if !refused { wrong.push("$expression") }
+    }
+    assert wrong == []
+}
+
+test "sizes need a unit" {
+    let wrong: Vec<str> = []
+    assert parse_size("0B")? == 0
+    assert parse_size("128k")? == 131_072
+    assert parse_size("2G")? == 2_147_483_648
+    for text in ["", "12", "K", "1.5M", "-1K", "99999999999P"] {
+        let refused = try { let _ = parse_size(text)?; false } catch { Stop { .. } => true }
+        if !refused { wrong.push("$text") }
+    }
+    assert format_size(1023) == "1023 B "
+    assert format_size(11238) == "11.0 KB"
+    assert format_size(5_242_880) == "5.0 MB"
+    assert wrong == []
+}
+
+test "only words of 10 to 40 hex digits can be object ids" {
+    let text = "fix 0123456789, x0123456789 é0123456789 012345678 0123456789_ (ABCDEF0123)"
+    let words: Vec<str> = []
+    for (from, to) in id_words(text) { words.push(text[from..to].clone()) }
+    assert words == ["0123456789", "ABCDEF0123"]
+}
+
+test "the old id joins the footers of a message" {
+    let id = git.Oid.from_hex(EMPTY_TREE)?
+    assert add_former_id("Subject", id) == "Subject\n\nFormer-commit-id: $EMPTY_TREE"
+    assert add_former_id("Subject\n\nSigned-off-by: a", id) == "Subject\n\nSigned-off-by: a\nFormer-commit-id: $EMPTY_TREE"
+    assert add_former_id("Subject\n\nA: b\n\nText", id) == "Subject\n\nA: b\n\nText\n\nFormer-commit-id: $EMPTY_TREE"
+}
+
+test "a rewritten commit has clean identities and no signature" {
+    let raw = "tree $EMPTY_TREE\nauthor  A <b>  <a@b> 12 -0130\ncommitter C <c> 5 +0200\ngpgsig x\n y\nencoding latin-1\n\nold"
+    let id = git.Oid.from_hex(EMPTY_TREE)?
+    let new_raw = rewrite_commit(raw, id, [id], "né", codec_of(raw))?
+    let expected = std.bytes.of_str("tree $EMPTY_TREE\nparent $EMPTY_TREE\nauthor A <b> 12 -0130\ncommitter C <c> 5 +0200\nencoding ISO-8859-1\n\nn")
+    expected.push(0xE9)
+    assert new_raw == expected
+}
+
+test "folders sort as if their names end in a slash" {
+    let id = git.Oid.from_hex(EMPTY_TREE)?
+    let entries: Vec<Entry> = []
+    for (name, mode) in [("a", MODE_TREE), ("a.txt", MODE_FILE), ("a0", MODE_FILE), ("a-b", MODE_FILE)] {
+        entries.push(Entry { mode, name: std.bytes.of_str(name), id })
+    }
+    entries.sort_by { x, y => tree_order(x, y) }
+    let names: Vec<str> = []
+    for e in parse_tree(format_tree(entries))? { names.push(decode_guess(e.name)) }
+    assert names == ["a-b", "a.txt", "a", "a0"]
+}
+
+test "options accept a value after a space or an equals sign" {
+    let wrong: Vec<str> = []
+    let o = parse_options(["-b", "1K", "--strip-biggest-blobs=3", "-p", "a,b", "repo", "--private"])?
+    assert o.bigger_than == Option.Some(1024u64)
+    assert o.biggest == Option.Some(3u64)
+    assert o.protect == ["a", "b"]
+    assert o.path == Option.Some("repo")
+    assert o.private_data
+    for args in ["--nope", "-b", "-B=x", "-D=a/b", "--private=x", "one two", "-fi=a -fi=b"] {
+        let refused = try { let _ = parse_options(args.split(" "))?; false } catch { Stop { .. } => true }
+        if !refused { wrong.push(args.clone()) }
+    }
+    assert wrong == []
+}

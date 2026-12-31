@@ -1,0 +1,259 @@
+/// The object database and the refs of the repository that is cleaned.
+namespace bfg
+
+pub struct Db {
+    pub repo: git.Repo
+    packs: git.pack.Set
+    /// The `objects` folder of the repository, then those of its alternates.
+    object_dirs: Vec<str>
+    /// Used for revisions, abbreviated ids and shallow commits.
+    store: git.object.Store
+    scratch: std.compress.deflate.InflateScratch
+}
+
+pub struct RefTip {
+    pub name: str
+    pub id: git.Oid
+    pub symbolic: bool
+}
+
+pub fn io_stop(what: str, path: str, kind: std.sys.IoKind) -> Stop { Stop { why: "Can't $what '$path': ${kind.message()}" } }
+
+/// Finds the Git folder for `path`: the folder itself, its `.git` folder, or its sibling `<path>.git`.
+pub fn resolve_git_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    for candidate in [path.clone(), std.path.join(path, ".git"), "$path.git"] {
+        let full = std.path.resolve(candidate) catch { std.sys.IoError { .. } => continue }
+        let complete = ["objects", "refs", "HEAD"].all { part => std.sys.Fs.exists(std.path.join(full, part)) ?? false }
+        if complete { return .Some(full) }
+    }
+    .None
+}
+
+pub fn open_db(git_dir: str) -> Db needs { std.sys.Fs } fails { Stop } {
+    try {
+        let repo = git.open_bare(git_dir)?
+        if !(repo.object_format()? is .Sha1) { fail Stop { why: "The repository at $git_dir uses SHA-256 object ids, and The BFG supports only SHA-1" } }
+        let packs = git.pack.Set.open_dir(.Sha1, repo.packs_dir())?
+        let store = git.object.Store.open(repo)?
+        store.max_object_bytes = std.u64.MAX
+        let object_dirs: Vec<str> = [repo.objects_dir()]
+        let alternates = std.path.join(repo.objects_dir(), "info/alternates")
+        if std.sys.Fs.exists(alternates)? {
+            for line in decode_guess(std.sys.Fs.read(alternates)?).lines() {
+                if line.is_empty() || line.starts_with("#") { continue }
+                let dir = std.path.normalize(std.path.join(repo.objects_dir(), line))
+                packs.append_dir(std.path.join(dir, "pack"))?
+                object_dirs.push(dir)
+            }
+        }
+        packs.max_object_bytes = std.u64.MAX
+        packs.max_delta_depth = 4096
+        Db { repo, packs, object_dirs, store, scratch: std.compress.deflate.InflateScratch.new() }
+    } catch {
+        std.sys.IoError { path, kind } => fail io_stop("open", path, kind)
+        Stop { why } => fail Stop { why }
+        e => fail Stop { why: "Can't open the repository at $git_dir: ${std.text.show(e)}" }
+    }
+}
+
+/// The folder that contains the repository's files, or the repository itself when it is bare.
+pub fn Db.top_dir(db: Db) -> str {
+    let dir = db.repo.git_dir
+    if dir.ends_with("/.git") { dir[0..dir.len() - 5].clone() } else { dir.clone() }
+}
+
+priv fn loose_path(dir: str, id: git.Oid) -> str {
+    let hex = id.to_hex()
+    "$dir/${hex[0..2]}/${hex[2..40]}"
+}
+
+priv fn Db.find_loose(db: Db, id: git.Oid) -> Option<str> needs { std.sys.Fs } {
+    for dir in db.object_dirs {
+        let path = loose_path(dir, id)
+        if std.sys.Fs.exists(path) ?? false { return .Some(path) }
+    }
+    .None
+}
+
+pub fn Db.exists(db: Db, id: git.Oid) -> bool needs { std.sys.Fs } {
+    db.packs.locate(id) is .Some(_) || db.find_loose(id) is .Some(_)
+}
+
+pub fn Db.read(mut db: Db, id: git.Oid) -> git.object.Object needs { std.sys.Fs } fails { Stop } {
+    try {
+        if db.packs.locate(id) is .Some(_) { return db.packs.read(id)? }
+        let .Some(path) = db.find_loose(id) else { fail git.Error.ObjectNotFound }
+        git.object.parse_loose_with_scratch(std.sys.Fs.read(path)?, std.u64.MAX, mut db.scratch)?
+    } catch {
+        std.sys.IoError { path, kind } => fail io_stop("read", path, kind)
+        e => fail unreadable(id, e)
+    }
+}
+
+pub fn unreadable(id: git.Oid, e: git.Error) -> Stop { Stop { why: "Can't read the object ${id.to_hex()}: ${std.text.show(e)}" } }
+
+pub fn Db.header(mut db: Db, id: git.Oid) -> git.object.Header needs { std.sys.Fs } fails { Stop } {
+    try {
+        if db.packs.locate(id) is .Some(_) {
+            let (kind, size) = db.packs.read_header(id)?
+            return git.object.Header { kind, size }
+        }
+        let .Some(path) = db.find_loose(id) else { fail git.Error.ObjectNotFound }
+        git.object.parse_loose_header(std.sys.Fs.read(path)?)?
+    } catch {
+        std.sys.IoError { path, kind } => fail io_stop("read", path, kind)
+        e => fail unreadable(id, e)
+    }
+}
+
+pub fn Db.size(mut db: Db, id: git.Oid) -> Option<u64> needs { std.sys.Fs } {
+    if !db.exists(id) { return .None }
+    let header = db.header(id) catch { Stop { .. } => return .None }
+    .Some(header.size)
+}
+
+/// Stores an object, unless the repository has it already.
+pub fn Db.insert(mut db: Db, kind: git.ObjectKind, data: [u8]) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+    let id = git.Oid.hash_object(.Sha1, kind, data)
+    if db.exists(id) { return id }
+    let whole = std.bytes.Bytes.with_capacity(data.len() + 32)
+    whole.push_str("${kind.name()} ${data.len()}")
+    whole.push_byte(0)
+    whole.push_bytes(data)
+    let path = loose_path(db.object_dirs[0], id)
+    let folder = path[0..path.len() - 39]
+    let temporary = "$folder/tmp_obj_${id.to_hex()}"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        let fd = std.sys.Fs.open(temporary, .Truncate)?
+        std.sys.Fs.write_all(fd, std.compress.deflate.deflate_zlib(whole)) catch {
+            e => {
+                std.sys.Fs.close(move fd)?
+                fail e
+            }
+        }
+        std.sys.Fs.close(move fd)?
+        // Git also links and unlinks. On macOS a rename can take 50 times as long.
+        std.sys.Fs.link_os(std.path.OsPath.from_str(temporary), std.path.OsPath.from_str(path))?
+        std.sys.Fs.remove(temporary)?
+    } catch { std.sys.IoError { path: failed, kind: reason } => fail io_stop("write", failed, reason) }
+    id
+}
+
+pub fn Db.parents(db: Db, id: git.Oid, raw: [u8]) -> Vec<git.Oid> fails { Stop } {
+    if db.store.is_shallow(id) { return [] }
+    parent_ids(raw) catch { e => fail unreadable(id, e) }
+}
+
+pub fn Db.tree_of(db: Db, id: git.Oid, raw: [u8]) -> git.Oid fails { Stop } {
+    header_id(raw, "tree") catch { e => fail unreadable(id, e) }
+}
+
+/// Follows tags to the object that they point to in the end.
+pub fn Db.peel(mut db: Db, id: git.Oid) -> (git.Oid, git.ObjectKind) needs { std.sys.Fs } fails { Stop } {
+    let at = id
+    loop () {
+        let kind = db.header(at)?.kind
+        if !(kind is .Tag) { return (at, kind) }
+        let raw = db.read(at)?.data
+        at = header_id(raw, "object") catch { e => fail unreadable(at, e) }
+    }
+}
+
+pub fn Db.resolve(mut db: Db, revision: str) -> Option<git.Oid> needs { std.sys.Fs } fails { Stop } {
+    let id = git.rev.rev_parse(db.repo, mut db.store, revision) catch {
+        std.sys.IoError { path, kind } => fail io_stop("read", path, kind)
+        git.Error.RefNotFound | git.Error.ObjectNotFound | git.Error.BadRevSpec | git.Error.AmbiguousPrefix | git.Error.InvalidOid | git.Error.BadRef => return .None
+        e => fail Stop { why: "Can't look up '$revision': ${std.text.show(e)}" }
+    }
+    .Some(id)
+}
+
+/// The only object whose id starts with `prefix`.
+pub fn Db.unique(db: Db, prefix: str) -> Option<git.Oid> needs { std.sys.Fs } fails { Stop } {
+    let id = db.store.resolve_prefix(prefix) catch {
+        std.sys.IoError { path, kind } => fail io_stop("read", path, kind)
+        git.Error.ObjectNotFound | git.Error.AmbiguousPrefix => return .None
+        e => fail Stop { why: "Can't look up the object id $prefix: ${std.text.show(e)}" }
+    }
+    .Some(id)
+}
+
+pub fn Db.abbreviate(db: Db, id: git.Oid, length: u64) -> str needs { std.sys.Fs } fails { Stop } {
+    let n = length
+    while n < 40 && db.unique(id.short_hex(n))? != Option.Some(id) { n += 1 }
+    id.short_hex(n)
+}
+
+/// `HEAD`, then all refs by name. A ref that points to nothing is left out.
+pub fn Db.refs(mut db: Db) -> Vec<RefTip> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<RefTip> = []
+    try {
+        let all: Vec<git.refs.Ref> = [git.refs.read_head(db.repo)?]
+        for r in move git.refs.list_refs(db.repo, "")? { all.push(move r) }
+        for r in all {
+            match r.target {
+                .Direct { oid } => out.push(RefTip { name: r.name.clone(), id: oid, symbolic: false })
+                .Symbolic { .. } => if db.resolve(r.name)? is .Some(id) { out.push(RefTip { name: r.name.clone(), id, symbolic: true }) }
+            }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail io_stop("read", path, kind)
+        Stop { why } => fail Stop { why }
+        e => fail Stop { why: "Can't read the refs of ${db.repo.git_dir}: ${std.text.show(e)}" }
+    }
+    out
+}
+
+/// Points `name` to `id`. A lock file, as Git uses, keeps other processes away from the ref.
+pub fn Db.update_ref(mut db: Db, name: str, old: git.Oid, id: git.Oid) needs { std.sys.Fs } fails { Stop } {
+    let path = std.path.join(if name == "HEAD" { db.repo.git_dir } else { db.repo.common_dir }, name)
+    let lock = "$path.lock"
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        let fd = std.sys.Fs.open(lock, .CreateNew)?
+        errdefer { let _ = try std.sys.Fs.remove(lock) }
+        std.sys.Fs.write_all(fd, "${id.to_hex()}\n") catch { e => {
+                std.sys.Fs.close(move fd)?
+                fail e
+            } }
+        std.sys.Fs.close(move fd)?
+        if db.resolve(name)? != Option.Some(old) { fail Stop { why: "The ref $name changed while The BFG was running. Run The BFG again." } }
+        std.sys.Fs.rename(lock, path)?
+    } catch {
+        std.sys.IoError { path, kind } => fail io_stop("update the ref file", path, kind)
+        Stop { why } => fail Stop { why }
+    }
+}
+
+@derive(Copy)
+pub struct SizedId {
+    pub id: git.Oid
+    pub size: u64
+}
+
+/// The blobs in the packfiles, largest first.
+pub fn Db.biggest_blobs(mut db: Db) -> Vec<SizedId> needs { std.sys.Fs } fails { Stop } {
+    let found: Vec<SizedId> = []
+    try {
+        for dir in db.object_dirs {
+            let packs_dir = std.path.join(dir, "pack")
+            if !std.sys.Fs.exists(packs_dir)? { continue }
+            for file in std.sys.Fs.list(packs_dir)? {
+                if !file.name.ends_with(".idx") { continue }
+                let index = git.pack.parse_idx(.Sha1, std.sys.Fs.read(std.path.join(packs_dir, file.name))?)?
+                for i in 0..index.count.to_u64() {
+                    let .Some(id) = index.oid_at(i) else { break }
+                    let (kind, size) = db.packs.read_header(id)?
+                    if kind is .Blob || size > 1_048_576 { found.push(SizedId { id, size }) }
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail io_stop("read", path, kind)
+        e => fail Stop { why: "Can't read the packfiles: ${std.text.show(e)}" }
+    }
+    found.sort_by { a, b => a.size.cmp(b.size) }
+    found.reverse()
+    found
+}

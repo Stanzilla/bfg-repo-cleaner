@@ -1,0 +1,459 @@
+/// The expressions that the options and the `--replace-text` file accept: `literal:`, `glob:` and
+/// `regex:`. Regular expressions have Java syntax, so they are translated for the Blood engine.
+namespace bfg
+
+pub enum Matcher {
+    Literal { text: str }
+    Pattern { engine: regex.PcreMatcher }
+}
+
+pub enum Part {
+    Text { text: str }
+    Group { index: u64 }
+}
+
+pub struct Replacement {
+    pub find: Matcher
+    pub parts: Vec<Part>
+}
+
+const TERMINATORS: str = r"\r\x{85}\x{2028}\x{2029}"
+
+priv fn end_of_input() -> str { "(?=(?:\\r\\n|(?<!\\r)\\n|[$TERMINATORS])?\\z)" }
+priv fn end_of_line() -> str { "(?:(?=[$TERMINATORS]|\\z)|(?<!\\r)(?=\\n))" }
+priv fn start_of_line() -> str { r"(?:\A|(?<=[\n\x{85}\x{2028}\x{2029}])(?!\z)|(?<=\r)(?!\n|\z))" }
+priv fn any_char() -> str { "[^\\n$TERMINATORS]" }
+
+/// The ranges of a Java class escape. Java classes are ASCII only, and the classes of the Blood engine are not.
+priv fn class_ranges(name: str) -> Option<str> {
+    .Some(match name {
+        "d" | "Digit" => "0-9"
+        "D" => r"\x{0}-\x{2F}\x{3A}-\x{10FFFF}"
+        "w" => "a-zA-Z_0-9"
+        "W" => r"\x{0}-\x{2F}\x{3A}-\x{40}\x{5B}-\x{5E}\x{60}\x{7B}-\x{10FFFF}"
+        "s" | "Space" => r"\x{9}-\x{D}\x{20}"
+        "S" => r"\x{0}-\x{8}\x{E}-\x{1F}\x{21}-\x{10FFFF}"
+        "Lower" => "a-z"
+        "Upper" => "A-Z"
+        "ASCII" => r"\x{0}-\x{7F}"
+        "Alpha" => "a-zA-Z"
+        "Alnum" => "a-zA-Z0-9"
+        "Punct" => r"\x{21}-\x{2F}\x{3A}-\x{40}\x{5B}-\x{60}\x{7B}-\x{7E}"
+        "Graph" => r"\x{21}-\x{7E}"
+        "Print" => r"\x{20}-\x{7E}"
+        "Blank" => r"\x{9}\x{20}"
+        "Cntrl" => r"\x{0}-\x{1F}\x{7F}"
+        "XDigit" => "0-9a-fA-F"
+        _ => return .None
+    })
+}
+
+priv fn push_literal(mut out: str, c: std.text.Char) {
+    if c > ' ' && c < 0x7F && c != '_' && !std.text.is_alphanumeric(c) { out.push("\\") }
+    out.push_char(c)
+}
+
+priv struct Translated {
+    pattern: str
+    groups: u64 = 0
+    names: Map<str, u64> = Map.new()
+}
+
+@derive(Copy)
+priv struct Flags {
+    multi_line: bool = false
+    dot_all: bool = false
+}
+
+priv fn refuse(source: str, why: str) -> Stop { Stop { why: "Can't use the regular expression '$source': $why" } }
+
+/// Copies the escape at `at` into `out` and returns the position after it.
+priv fn translate_escape(source: str, at: u64, in_class: bool, groups: u64, mut out: str) -> u64 fails { Stop } {
+    if at + 1 >= source.len() { fail refuse(source, "it ends with a backslash") }
+    let next = source.byte(at + 1)
+    if next == 'Q' {
+        let end = source.find_from("\\E", at + 2) ?? source.len()
+        for c in source[at + 2..end].chars() { push_literal(mut out, c) }
+        return std.num.min(end + 2, source.len())
+    }
+    if next == 'u' {
+        if at + 6 > source.len() || !source.is_char_boundary(at + 6) { fail refuse(source, "\\u needs four hex digits") }
+        out.push("\\x{${source[at + 2..at + 6]}}")
+        return at + 6
+    }
+    if next == '0' { fail refuse(source, "octal escapes are not supported") }
+    if next >= '1' && next <= '9' {
+        // Java reads only as many digits as give a group that exists.
+        let group: u64 = (next - '0').to_u64()
+        if group > groups { fail refuse(source, "it refers to group $group, which does not exist") }
+        let end = at + 2
+        while end < source.len() && std.text.is_ascii_digit(source.byte(end)) {
+            let longer = group * 10 + (source.byte(end) - '0').to_u64()
+            if longer > groups { break }
+            group = longer
+            end += 1
+        }
+        out.push("(?:\\$group)")
+        return end
+    }
+    if next == 'Z' && !in_class {
+        out.push(end_of_input())
+        return at + 2
+    }
+    let name = source[at + 1..char_end(source, at + 1)].clone()
+    let end = at + 1 + name.len()
+    let negated = false
+    if next == 'p' || next == 'P' {
+        if end < source.len() && source.byte(end) == '{' {
+            let close = source.find_from("}", end) catch { NotFound { .. } => fail refuse(source, "\\p has no closing brace") }
+            name = source[end + 1..close].clone()
+            end = close + 1
+        }
+        negated = next == 'P'
+    }
+    if class_ranges(name) is .Some(ranges) {
+        if negated && in_class { fail refuse(source, "\\P{$name} in a character class is not supported") }
+        out.push(if in_class { ranges } else if negated { "[^$ranges]" } else { "[$ranges]" })
+    } else {
+        out.push(source[at..end])
+    }
+    end
+}
+
+/// Copies the character class at `at` into `out` and returns the position after it.
+priv fn translate_class(source: str, from: u64, mut out: str) -> u64 fails { Stop } {
+    let at = from + 1
+    out.push("[")
+    if at < source.len() && source.byte(at) == '^' {
+        out.push("^")
+        at += 1
+    }
+    let first = at
+    while at < source.len() {
+        let b = source.byte(at)
+        if b == ']' && at > first {
+            out.push("]")
+            return at + 1
+        }
+        if b == '[' || (b == '&' && at + 1 < source.len() && source.byte(at + 1) == '&') {
+            fail refuse(source, "nested character classes and && are not supported")
+        }
+        if b == '\\' { at = translate_escape(source, at, true, 0, mut out)?; continue }
+        let end = char_end(source, at)
+        out.push(source[at..end])
+        at = end
+    }
+    fail refuse(source, "a character class has no closing bracket")
+}
+
+/// Whether a count, such as `{2}`, `{2,}` or `{2,5}`, starts at `at`.
+priv fn is_repeat(source: str, at: u64) -> bool {
+    let close = source.find_from("}", at) ?? at + 1
+    let bounds = source[at + 1..close].clone()
+    let counts = bounds.split(",")
+    let low = std.num.parse_u32(counts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    if counts.len() == 1 || counts.len() == 2 && counts[1].is_empty() { return true }
+    let high = std.num.parse_u32(counts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    counts.len() == 2 && low <= high
+}
+
+priv fn translate_regex(source: str) -> Translated fails { Stop } {
+    let out = ""
+    let groups: u64 = 0
+    let names: Map<str, u64> = Map.new()
+    let flags = Flags {}
+    let outer: Vec<Flags> = []
+    let at: u64 = 0
+    while at < source.len() {
+        let b = source.byte(at)
+        if b == '\\' { at = translate_escape(source, at, false, groups, mut out)?; continue }
+        if b == '[' { at = translate_class(source, at, mut out)?; continue }
+        let end = char_end(source, at)
+        if b == '(' {
+            let saved = flags
+            let next = at + 1
+            if source[end..source.len()].starts_with("?") {
+                next = at + 2
+                let on = true
+                while next < source.len() && (source.byte(next) == '-' || std.text.is_ascii_alpha(source.byte(next))) {
+                    match source.byte(next) {
+                        '-' => { on = false }
+                        'm' => { flags.multi_line = on }
+                        's' => { flags.dot_all = on }
+                        'i' => {}
+                        _ => fail refuse(source, "only the inline flags i, m and s are supported")
+                    }
+                    next += 1
+                }
+                if next > at + 2 && next < source.len() && source.byte(next) == ')' {
+                    out.push(source[at..next + 1])
+                    at = next + 1
+                    continue
+                }
+                if source[next..source.len()].starts_with("<") && !source[next..source.len()].starts_with("<=") && !source[next..source.len()].starts_with("<!") {
+                    groups += 1
+                    let close = source.find_from(">", next) catch { NotFound { .. } => fail refuse(source, "a group name has no closing bracket") }
+                    names.insert(source[next + 1..close].clone(), groups)
+                }
+            } else { groups += 1 }
+            outer.push(saved)
+            out.push(source[at..next])
+            at = next
+            continue
+        }
+        match b {
+            ')' => {
+                flags = outer.pop() catch { NotFound { .. } => fail refuse(source, "it has too many closing parentheses") }
+                out.push(")")
+            }
+            '{' if !is_repeat(source, at) => fail refuse(source, "a '{' must have a count, or a backslash before it")
+            '.' if !flags.dot_all => out.push(any_char())
+            '$' => out.push(if flags.multi_line { end_of_line() } else { end_of_input() })
+            '^' if flags.multi_line => out.push(start_of_line())
+            _ => out.push(source[at..end])
+        }
+        at = end
+    }
+    Translated { pattern: move out, groups, names: move names }
+}
+
+priv fn bad_glob(glob: str, why: str) -> Stop { Stop { why: "Can't use the glob '$glob': $why" } }
+
+/// Follows the glob rules of the Java BFG (OpenJDK `sun.nio.fs.Globs`).
+priv fn translate_glob(glob: str) -> str fails { Stop } {
+    let chars: Vec<std.text.Char> = []
+    for c in glob.chars() { chars.push(c) }
+    let out = "\\A"
+    let in_group = false
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        i += 1
+        match c {
+            '\\' => {
+                if i == chars.len() { fail bad_glob(glob, "no character to escape") }
+                push_literal(mut out, chars[i])
+                i += 1
+            }
+            '[' => {
+                out.push("(?!/)[")
+                if i < chars.len() && chars[i] == '!' {
+                    out.push("^")
+                    i += 1
+                }
+                let last: Option<std.text.Char> = .None
+                let first = i
+                while i < chars.len() && chars[i] != ']' {
+                    let k = chars[i]
+                    if k == '/' { fail bad_glob(glob, "a class contains '/'") }
+                    if k == '-' && i > first {
+                        let .Some(low) = last else { fail bad_glob(glob, "invalid range") }
+                        if i + 1 < chars.len() && chars[i + 1] != ']' {
+                            if chars[i + 1] < low { fail bad_glob(glob, "invalid range") }
+                            out.push("-")
+                            i += 1
+                            push_literal(mut out, chars[i])
+                            last = .None
+                        } else { out.push("\\-") }
+                    } else {
+                        push_literal(mut out, k)
+                        // A range can't start with a hyphen or a caret that is first in its class.
+                        last = if k == '-' || k == '^' && chars[i - 1] == '[' { .None } else { .Some(k) }
+                    }
+                    i += 1
+                }
+                if i == chars.len() || i == first { fail bad_glob(glob, "missing ']'") }
+                i += 1
+                out.push("]")
+            }
+            '{' => {
+                if in_group { fail bad_glob(glob, "groups can't be nested") }
+                in_group = true
+                out.push("(?:(?:")
+            }
+            '}' if in_group => {
+                in_group = false
+                out.push("))")
+            }
+            ',' if in_group => out.push(")|(?:")
+            '*' => {
+                if i < chars.len() && chars[i] == '*' {
+                    out.push("${any_char()}*")
+                    i += 1
+                } else { out.push("[^/]*") }
+            }
+            '?' => out.push("[^/]")
+            _ => push_literal(mut out, c)
+        }
+    }
+    if in_group { fail bad_glob(glob, "missing '}'") }
+    out
+}
+
+priv fn compile(pattern: str, source: str) -> regex.PcreMatcher fails { Stop } {
+    regex.compile_pcre(pattern) catch { regex.Refused { why, .. } => fail refuse(source, why) }
+}
+
+/// Splits `literal:x`, `glob:x` or `regex:x` into its type and its expression.
+priv fn split_type(expression: str, default_type: str) -> (str, str) {
+    for kind in ["literal", "glob", "regex"] {
+        if expression.starts_with("$kind:") { return (kind.clone(), expression[kind.len() + 1..expression.len()].clone()) }
+    }
+    (default_type.clone(), expression.clone())
+}
+
+/// A matcher for a complete file or folder name.
+pub fn name_matcher(expression: str) -> Matcher fails { Stop } {
+    let (kind, text) = split_type(expression, "glob")
+    if text.contains("/") { fail Stop { why: "*** Can only match on filename, NOT path *** - remove '/' path segments" } }
+    match kind {
+        "literal" => Matcher.Literal { text }
+        "glob" => Matcher.Pattern { engine: compile("${translate_glob(text)?}\\z", text)? }
+        _ => Matcher.Pattern { engine: compile("\\A(?:${translate_regex(text)?.pattern})\\z", text)? }
+    }
+}
+
+pub fn Matcher.matches(m: Matcher, name: str) -> bool fails { Stop } {
+    match m {
+        .Literal { text } => text == name
+        .Pattern { engine } => {
+            let scratch = engine.scratch()
+            let hit = engine.try_captures_at_scratch(name, 0, mut scratch) catch {
+                regex.MatchLimitExceeded { .. } => fail Stop { why: "An expression is too complex to match against the name '$name'" }
+            }
+            hit is .Some(_)
+        }
+    }
+}
+
+/// Splits the text after `==>` into literal text and references to groups, by the rules of Java.
+priv fn parse_replacement(text: str, regex_: Translated) -> Vec<Part> fails { Stop } {
+    let bad = Stop { why: "Illegal group reference in the replacement text '$text'" }
+    let parts: Vec<Part> = []
+    let literal = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '$' {
+            at += 1
+            let index: u64 = 0
+            if at < text.len() && text.byte(at) == '{' {
+                let close = text.find_from("}", at) catch { NotFound { .. } => fail bad }
+                let .Some(named) = regex_.names.lookup(text[at + 1..close]) else { fail bad }
+                index = named
+                at = close + 1
+            } else {
+                if at >= text.len() || !std.text.is_ascii_digit(text.byte(at)) { fail bad }
+                index = (text.byte(at) - '0').to_u64()
+                at += 1
+                if index > regex_.groups { fail bad }
+                while at < text.len() && std.text.is_ascii_digit(text.byte(at)) {
+                    let longer = index * 10 + (text.byte(at) - '0').to_u64()
+                    if longer > regex_.groups { break }
+                    index = longer
+                    at += 1
+                }
+            }
+            parts.push(Part.Text { text: std.mem.take(mut literal) })
+            parts.push(Part.Group { index })
+            continue
+        }
+        if b == '\\' {
+            at += 1
+            if at >= text.len() { fail bad }
+        }
+        let end = char_end(text, at)
+        literal.push(text[at..end])
+        at = end
+    }
+    parts.push(Part.Text { text: move literal })
+    parts
+}
+
+/// One line of the `--replace-text` file: `expression` or `expression==>replacement`.
+pub fn parse_replacement_line(line: str) -> Replacement fails { Stop } {
+    let arrow = if line.is_empty() { 0 } else { line.find_from("==>", char_end(line, 0)) ?? line.len() }
+    let replacement = if arrow < line.len() { line[arrow + 3..line.len()].clone() } else { "***REMOVED***" }
+    let (kind, text) = split_type(line[0..arrow].clone(), "literal")
+    if text.is_empty() { fail Stop { why: "The replacement line '$line' has no expression" } }
+    if kind == "literal" {
+        return Replacement { find: Matcher.Literal { text }, parts: [Part.Text { text: replacement }] }
+    }
+    let translated = if kind == "glob" { Translated { pattern: "${translate_glob(text)?}${end_of_input()}" } } else { translate_regex(text)? }
+    Replacement { find: Matcher.Pattern { engine: compile(translated.pattern, text)? }, parts: parse_replacement(replacement, translated)? }
+}
+
+pub fn Replacement.apply(r: Replacement, line: str) -> str fails { Stop } {
+    let engine = match r.find {
+        .Literal { text } => {
+            let .Text { text: with } = r.parts[0] else { return line.clone() }
+            return line.replace(text, with)
+        }
+        .Pattern { engine } => engine
+    }
+    let out = ""
+    let scratch = engine.scratch()
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at <= line.len() {
+        let hit = engine.try_captures_at_scratch(line, at, mut scratch) catch {
+            regex.MatchLimitExceeded { .. } => fail Stop { why: "A regular expression in the replacement file is too complex for a line of ${line.len()} bytes" }
+        }
+        let .Some(groups) = hit else { break }
+        let .Some(whole) = groups[0] else { break }
+        out.push(line[copied..whole.lo])
+        for part in r.parts {
+            match part {
+                .Text { text } => out.push(text)
+                .Group { index } => if groups[index] is .Some(g) { out.push(line[g.lo..g.hi]) }
+            }
+        }
+        copied = whole.hi
+        at = if whole.hi > whole.lo { whole.hi } else if whole.hi < line.len() { char_end(line, whole.hi) } else { line.len() + 1 }
+    }
+    out.push(line[copied..line.len()])
+    out
+}
+
+/// The end of the line that starts at `from`, after its `\n`, `\r\n` or `\r`.
+priv fn next_line(text: str, from: u64) -> u64 {
+    let at = std.bytes.find_byte2(text, from, text.len(), '\n', '\r')
+    if at >= text.len() { return text.len() }
+    if text.byte(at) == '\r' && at + 1 < text.len() && text.byte(at + 1) == '\n' { at + 2 } else { at + 1 }
+}
+
+/// `text` with every replacement made in each line, or `.None` when no line changes.
+pub fn replace_text(replacements: Vec<Replacement>, text: str) -> Option<str> fails { Stop } {
+    let out = ""
+    let changed = false
+    let at: u64 = 0
+    // An expression can't contain a line break, so literal replacements need no split into lines.
+    let whole = replacements.all { r => r.find is .Literal { .. } }
+    loop () {
+        let end = if whole { text.len() } else { next_line(text, at) }
+        let line = text[at..end].clone()
+        for r in replacements { line = r.apply(line)? }
+        if line != text[at..end] { changed = true }
+        out.push(line)
+        at = end
+        if at >= text.len() { break }
+    }
+    if changed { .Some(out) } else { .None }
+}
+
+/// JGit's test: a NUL, or a carriage return that no line feed follows, near the start.
+pub fn is_binary(raw: [u8]) -> bool {
+    let n = std.num.min(raw.len(), 8192)
+    for i in 0..n {
+        if raw[i] == 0 || (raw[i] == '\r' && i + 1 < n && raw[i + 1] != '\n') { return true }
+    }
+    false
+}
+
+/// The codec of a text file, or `.None` when it is binary. Only the start of the file is examined.
+pub fn text_codec(raw: [u8]) -> Option<Codec> {
+    let sample = raw[0..std.num.min(raw.len(), 8000)]
+    if is_binary(sample) { return .None }
+    let _ = std.bytes.validate_utf8(sample) catch { std.Malformed { .. } => return .Some(.Latin1) }
+    .Some(.Utf8)
+}

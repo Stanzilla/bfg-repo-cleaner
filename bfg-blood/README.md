@@ -1,0 +1,31 @@
+# BFG Repo-Cleaner in Blood
+
+This package is a port of The BFG command line to [Blood](https://github.com/anomalyco/blood). It has the same options as the Scala version, and it gives rewritten commits, trees and tags the same ids.
+
+```
+blood build
+./bfg --strip-blobs-bigger-than 1M --replace-text banned.txt repo.git
+```
+
+## Checks
+
+```
+blood test
+python3 parity.py path/to/bfg-1.15.0.jar
+```
+
+`blood test` includes a proof for each validation of the options, the expressions and the strict object checks. A proof gives the validation every list of words up to a fixed length, and compares each answer with the answer of the original. The proof does not cover longer inputs or other words. The words and the answers are in `verdicts_tests.blood`. To write that file again, run `java -cp path/to/bfg-1.15.0.jar Verdicts.java > verdicts_tests.blood`.
+
+`parity.py` runs this program and a released BFG jar on the sample repositories of the Scala tests. It compares the refs, the history, the reports and the printed output. It also gives both programs input that they must refuse, and makes sure that each one gives the reason and changes no ref. The case with 10,001 commits can take two minutes, because the jar is slow on it.
+
+## Differences from the Scala version
+
+- The exit code is 1 after an error. The Scala version often exits with 0.
+- `Total size (unpacked)` counts every blob. The Scala version counts blobs of equal size only once.
+- `cache-stats.txt` is not written, because it describes the JVM caches.
+- Regular expressions run on the Blood engine. `(?i)` ignores case for all letters, not only ASCII letters. The flags `x`, `u`, `d` and `U`, nested character classes, `&&`, octal escapes and references to groups that do not exist give an error.
+- Negative sizes and counts give an error, and so does a value for an option that takes none, such as `--private=no`. The Scala version accepts them.
+- An expression that needs too many steps on a line stops the run before any ref changes.
+- The line numbers of protected dirt can differ in long changed ranges, because the diff algorithm is different.
+- A repository that The BFG processed before is pruned with `git gc`, so that case needs Git on the `PATH`.
+- Repositories with SHA-256 ids are refused with a clear message.

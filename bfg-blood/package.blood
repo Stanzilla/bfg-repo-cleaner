@@ -1,0 +1,17 @@
+/// `bfg`: The BFG Repo-Cleaner. Removes large or private data from the history of a Git repository.
+Package {
+    name: "bfg"
+    version: "1.15.1"
+    toolchain: "0.0.28"
+    entry: "bfg.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    grants: [
+        Grant { via: ["git", "walk"], source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}

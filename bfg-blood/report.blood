@@ -1,0 +1,218 @@
+/// What The BFG prints, and the files that it writes to the `.bfg-report` folder.
+namespace bfg
+
+/// The object that a `--protect-blobs-from` revision points to.
+pub struct Protected {
+    pub id: git.Oid
+    pub kind: git.ObjectKind
+    /// The tree or blob that it leads to.
+    pub content: git.Oid
+    pub is_tree: bool
+    pub revisions: Vec<str>
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } fails { Stop } {
+    std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { path, kind } => fail io_stop("write to", path, kind) }
+}
+
+pub fn report_dir(db: Db) -> str needs { std.sys.Clock } fails { Stop } {
+    let now = std.time.local(std.sys.Clock.wall()) catch { std.sys.IoError { path, kind } => fail io_stop("find the local time with", path, kind) }
+    "${db.top_dir()}.bfg-report/${std.time.format_civil(now, "%Y-%m-%d")}/${std.time.format_civil(now, "%H-%M-%S")}"
+}
+
+priv fn write_lines(path: str, lines: Vec<str>) needs { std.sys.Fs } fails { Stop } {
+    let text = ""
+    for line in lines { text.push("$line\n") }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.Fs.write_atomic(path, text)?
+    } catch { std.sys.IoError { path: failed, kind } => fail io_stop("write", failed, kind) }
+}
+
+pub fn say_refs(mut db: Db, refs: Vec<RefTip>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let names: Vec<Vec<str>> = [[], [], [], []]
+    for r in refs {
+        let place: u64 = match db.header(r.id)?.kind { .Commit => 0, .Tree => 1, .Blob => 2, .Tag => 3 }
+        names[place].push(r.name.clone())
+    }
+    for i in 0..names.len() {
+        if names[i].is_empty() { continue }
+        let kind = ["commit", "tree", "blob", "tag"][i]
+        say("Found ${names[i].len()} $kind-pointing refs : ${std.text.join(abbreviate(names[i], 4), ", ")}")?
+    }
+}
+
+priv struct Dirt {
+    path: str
+    entry: Entry
+    new_id: Option<git.Oid>
+}
+
+/// Collects the files of `before` that `after` does not have, or has with other content.
+priv fn find_dirt(mut db: Db, before: git.Oid, after: Option<git.Oid>, folder: str, mut out: Vec<Dirt>) needs { std.sys.Fs } fails { Stop } {
+    let new_entries: Vec<Entry> = []
+    if after is .Some(id) {
+        let raw = db.read(id)?.data
+        new_entries = parse_tree(raw) catch { e => fail unreadable(id, e) }
+    }
+    let raw = db.read(before)?.data
+    for e in parse_tree(raw) catch { e => fail unreadable(before, e) } {
+        let new_id: Option<git.Oid> = .None
+        for n in new_entries { if n.name == e.name && n.is_tree() == e.is_tree() { new_id = .Some(n.id) } }
+        if new_id == Option.Some(e.id) { continue }
+        let path = "$folder${decode_guess(e.name)}"
+        if e.is_tree() { find_dirt(mut db, e.id, new_id, "$path/", mut out)? } else {
+            out.push(Dirt { path, entry: Entry { mode: e.mode, name: e.name.clone(), id: e.id }, new_id })
+        }
+    }
+}
+
+/// The changed lines of `before`, for example `3;7-9`. Empty for a binary file.
+priv fn changed_lines(before: [u8], after: [u8]) -> str {
+    if is_binary(before) || is_binary(after) { return "" }
+    let ranges: Vec<str> = []
+    let from: Option<u64> = .None
+    let to: u64 = 0
+    let edits = diff.diff_lines(before, after)
+    for i in 0..edits.len() + 1 {
+        if i < edits.len() && !(edits[i].op is .Equal) {
+            if from is .None { from = .Some(edits[i].a_start) }
+            to = edits[i].a_start + edits[i].a_len
+        } else if from is .Some(start) {
+            ranges.push(if start + 1 == to { "$to" } else { "${start + 1}-$to" })
+            from = .None
+        }
+    }
+    std.text.join(ranges, ";")
+}
+
+pub fn say_protection(mut db: Db, rules: Rules, protected: Vec<Protected>, dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    say(title("Protected commits"))?
+    if protected.is_empty() {
+        return say("You're not protecting any commits, which means the BFG will modify the contents of even *current* commits.\n\nThis isn't recommended - ideally, if your current commits are dirty, you should fix up your working copy and commit that, check that your build still works, and only then run the BFG to clean up your history.")?
+    }
+    say("These are your protected commits, and so their contents will NOT be altered:\n")?
+    let unprotected = Cleaner.new([])
+    let any_dirt = false
+    for p in protected {
+        let head = " * ${p.kind.name()} ${p.id.short_hex(8)} (protected by '${std.text.join(p.revisions, "', '")}')"
+        let new_id = unprotected.clean(mut db, rules, p.content)?
+        if new_id == p.content { say(head)?; continue }
+        any_dirt = true
+        let dirt: Vec<Dirt> = []
+        find_dirt(mut db, p.content, .Some(new_id), "", mut dirt)?
+        if dirt.is_empty() { say("$head - dirty")?; continue }
+        say("$head - contains ${plural(dirt.len(), "dirty file")} : ")?
+        let shown: Vec<str> = []
+        let rows: Vec<str> = []
+        for d in dirt {
+            let size = if db.size(d.entry.id) is .Some(n) { "$n" } else { "" }
+            let note = if d.entry.mode == MODE_GITLINK { " (submodule)" } else if db.size(d.entry.id) is .Some(n) { " (${format_size(n)})" } else { "" }
+            shown.push("${d.path}$note")
+            let mode = match d.entry.mode {
+                MODE_FILE => "regular-file"
+                MODE_EXECUTABLE => "executable"
+                MODE_SYMLINK => "symlink"
+                _ => "submodule"
+            }
+            let (change, lines) = if d.new_id is .Some(id) { ("MODIFY", changed_lines(db.read(d.entry.id)?.data, db.read(id)?.data)) } else { ("DELETE", "") }
+            rows.push("${d.entry.id.to_hex()},$change,$mode,${d.path},$size,$lines")
+        }
+        for line in abbreviate(shown, 3) { say("\t- $line")? }
+        write_lines("$dir/protected-dirt/${p.id.short_hex(8)}-${std.text.join(p.revisions, "_").replace("/", "-")}.csv", rows)?
+    }
+    if any_dirt {
+        say("""
+
+WARNING: The dirty content above may be removed from other commits, but as
+the *protected* commits still use it, it will STILL exist in your repository.
+
+Details of protected dirty content have been recorded here :
+
+$dir/protected-dirt/
+
+If you *really* want this content gone, make a manual commit that removes it,
+and then run the BFG on a fresh copy of your repo.
+""")?
+    }
+}
+
+priv fn say_history(c: Cleaner, commits: Vec<git.Oid>, dirty_trees: Vec<bool>) needs { std.sys.Stdio } fails { Stop } {
+    let width = std.num.clamp(commits.len(), 20, 60)
+    let chart = ""
+    // The Java BFG rounds the start of each part with 32-bit floats. This does the same.
+    let part = commits.len().to_f32() / width.to_f32()
+    for u in 0..width {
+        let from = (u.to_f32() * part + 0.5).floor().to_u32_sat().to_u64()
+        let to = std.num.min((((u + 1).to_f32() * part) + 0.5).floor().to_u32_sat().to_u64(), commits.len())
+        let mark = " "
+        for i in from..to {
+            if dirty_trees[i] { mark = "D"; break }
+            if c.is_dirty(commits[i]) { mark = "m" } else if mark == " " { mark = "." }
+        }
+        chart.push(mark)
+    }
+    say(title("Commit Tree-Dirt History"))?
+    say("\tEarliest${" ".repeat(width - 14)}Latest\n\t|${" ".repeat(width - 2)}|\n\t$chart")?
+    say("\n\tD = dirty commits (file tree fixed)\n\tm = modified commits (commit message or parents changed)\n\t. = clean commits (no changes to file tree)\n")?
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    for i in 0..commits.len() {
+        if first is .None && c.is_dirty(commits[i]) { first = .Some(i) }
+        if dirty_trees[i] { last = .Some(i) }
+    }
+    let rows: Vec<Vec<str>> = []
+    for (name, place) in [("First modified commit", first), ("Last dirty commit", last)] {
+        if place is .Some(i) { rows.push([name.clone(), commits[i].short_hex(8), c.cleaned(commits[i]).short_hex(8)]) }
+    }
+    if !rows.is_empty() { std.sys.Stdio.write_out(format_table(["", "Before", "After"], rows)) catch { std.sys.IoError { path, kind } => fail io_stop("write to", path, kind) } }
+}
+
+priv fn say_files(mut db: Db, c: Cleaner, deleted: bool, dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let by_name: std.BTreeMap<str, Vec<FileChange>> = std.BTreeMap.new()
+    for change in c.changes.items_view() {
+        if change.after is .None != deleted { continue }
+        let list: Vec<FileChange> = []
+        if by_name.remove(change.name) is .Some(known) { list = move known }
+        list.push(FileChange { name: change.name.clone(), before: change.before, after: change.after })
+        by_name.insert(change.name.clone(), move list)
+    }
+    if by_name.is_empty() { return }
+    let rows: Vec<Vec<str>> = []
+    let lines: Vec<str> = []
+    while by_name.pop_first() is .Some((name, changes)) {
+        let shown: Vec<str> = []
+        for change in changes {
+            if change.after is .Some(after) {
+                shown.push("${change.before.short_hex(8)} ⇒ ${after.short_hex(8)}")
+                lines.push("${change.before.to_hex()} ${after.to_hex()} $name")
+            } else {
+                let size = db.size(change.before)
+                shown.push("${change.before.short_hex(8)}${if size is .Some(n) { " (${format_size(n)})" } else { "" }}")
+                lines.push("${change.before.to_hex()} ${if size is .Some(n) { "$n" } else { "" }} $name")
+            }
+        }
+        rows.push([name.clone(), std.text.join(abbreviate(shown, 3), ", ")])
+    }
+    say(title(if deleted { "Deleted files" } else { "Changed files" }))?
+    let table = format_table(["Filename", if deleted { "Git id" } else { "Before & After" }], rows)
+    say(table[0..table.len() - 1])?
+    write_lines("$dir/${if deleted { "deleted" } else { "changed" }}-files.txt", lines)?
+}
+
+pub fn say_results(mut db: Db, c: Cleaner, commits: Vec<git.Oid>, dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let dirty_trees: Vec<bool> = []
+    for id in commits {
+        let raw = db.read(id)?.data
+        dirty_trees.push(c.is_dirty(db.tree_of(id, raw)?))
+    }
+    say_history(c, commits, dirty_trees)?
+    say_files(mut db, c, false, dir)?
+    say_files(mut db, c, true, dir)?
+    let lines: Vec<str> = []
+    c.ids.for_each() { old, id => if old != id { lines.push("${old.to_hex()} ${id.to_hex()}") } }
+    lines.sort()
+    say("\n\nIn total, ${lines.len()} object ids were changed. Full details are logged here:\n\n\t$dir")?
+    write_lines("$dir/object-id-map.old-new.txt", lines)?
+    say("\nBFG run is complete! When ready, run: git reflog expire --expire=now --all && git gc --prune=now --aggressive")?
+}

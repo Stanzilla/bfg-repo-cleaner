@@ -1,0 +1,135 @@
+/// Proofs that the validations accept and refuse the same inputs as the original BFG. Each proof visits every
+/// input that `verdicts_tests.blood` has an answer for: all lists of its words, up to a fixed length.
+namespace bfg
+
+@derive(Copy)
+priv enum Validation { Arguments, Size, Number, Preference, Name, BlobId, GroupReference, Regex, Tree, Commit, Identity, Date, Tag }
+
+@derive(Copy)
+priv enum Mutant { AcceptAll, RefuseAll }
+
+priv fn accepts(v: Validation, words: Vec<str>) -> bool {
+    let text = std.text.join(words, "")
+    let commit = "tree $EMPTY_TREE\nauthor "
+    let committer = "committer A <a> 1 +0000\n\n"
+    try {
+        match v {
+            .Arguments => { let _ = parse_options(words)? }
+            .Size => { let _ = parse_options(["--strip-blobs-bigger-than=$text"])? }
+            .Number => { let _ = parse_options(["--strip-biggest-blobs=$text"])? }
+            .Preference => { let _ = parse_options(["--fix-filename-duplicates-preferring=$text"])? }
+            .Name => { let _ = parse_options(["--delete-files=$text"])? }
+            .BlobId => { if parse_id(text) is .None { fail Stop { why: "" } } }
+            .GroupReference => { let _ = parse_replacement_line("regex:(?<x>a)==>$text")? }
+            .Regex => { let _ = parse_replacement_line("regex:a$text")? }
+            .Tree => check_tree(text)?
+            .Commit => check_commit(text)?
+            .Identity => check_commit("$commit$text$committer")?
+            .Date => check_commit("${commit}A <a$text$committer")?
+            .Tag => check_tag(text)?
+        }
+        true
+    } catch { Stop { .. } => false }
+}
+
+/// Inputs that the original accepts and this port refuses on purpose.
+priv fn refused_on_purpose(v: Validation, words: Vec<str>) -> bool {
+    let text = std.text.join(words, "")
+    match v {
+        // A negative size or count has no meaning, and `0x1` is not a decimal number.
+        .Size => text.starts_with("-")
+        .Number => text.starts_with("-") || text.contains("x")
+        .Regex => {
+            // Java permits a count that has no item, a count after another repeat, and `(?)`. They have no use.
+            if text.contains("(?)") { return true }
+            let no_item: Vec<str> = ["(", "|", "*", "+", "?", "{1}", "{1,}", "{1,2}"]
+            let last = ""
+            let escaped = false
+            for word in words {
+                if escaped {
+                    // The port has no octal escapes, and a reference to a group that does not exist can match nothing.
+                    if word == "0" || (word == "1" && words[0] != "(a)") { return true }
+                    escaped = false
+                    last = ""
+                    continue
+                }
+                if word.len() > 2 && word.starts_with("{") && no_item.contains(last) { return true }
+                escaped = word == "\\"
+                last = word.clone()
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The inputs as a tree: a state is the number of an input, and an action adds one word to it.
+priv struct Inputs {
+    validation: Validation
+    verdicts: Verdicts
+    mutant: Option<Mutant>
+}
+
+priv fn Inputs.words_of(m: Inputs, input: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = input
+    while rest > 0 {
+        out.push(m.verdicts.words[(rest - 1) % m.verdicts.words.len()].clone())
+        rest = (rest - 1) / m.verdicts.words.len()
+    }
+    out.reverse()
+    out
+}
+
+impl verify.Model<u64, u64> for Inputs {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(m: Self, s: u64, mut out: Vec<u64>) {
+        for word in 0..m.verdicts.words.len() { if s * m.verdicts.words.len() + word + 1 < m.verdicts.inputs { out.push(word) } }
+    }
+    fn step(m: Self, s: u64, word: u64) -> Option<u64> { .Some(s * m.verdicts.words.len() + word + 1) }
+    fn check(m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        let words = m.words_of(s)
+        let four = std.enc.hex_nibble(m.verdicts.accepted.byte(s / 4)) ?? 0
+        let expected = (four >> (3 - s % 4).to_u8()) & 1 == 1 && !refused_on_purpose(m.validation, words)
+        let actual = match m.mutant {
+            .None => accepts(m.validation, words)
+            .Some(.AcceptAll) => true
+            .Some(.RefuseAll) => false
+        }
+        if actual != expected {
+            broken.push(verify.FailureId.invariant("verdict", .Custom("[${std.text.join(words, "|")}] is ${if actual { "accepted" } else { "refused" }}")))
+        }
+    }
+}
+
+impl verify.Named<u64> for Inputs {
+    fn action_name(_m: Self, _word: u64) -> str { "add word" }
+}
+
+/// Proves the validation for every input, and shows that the proof fails without the validation.
+priv fn prove(name: str, validation: Validation, verdicts: || -> Verdicts) needs { std.test.Asserts } {
+    let found = verify.spec<Inputs, u64, u64>(Inputs { validation, verdicts: verdicts(), mutant: .None }).try_explore(.{ name: name.clone() })
+    found.verdict.assert_proved()
+    assert found.space.states_len() == verdicts().inputs
+    let checks: Vec<verify.BreakVerdict> = []
+    for mutant in [Mutant.AcceptAll, Mutant.RefuseAll] {
+        let broken = verify.spec<Inputs, u64, u64>(Inputs { validation, verdicts: verdicts(), mutant: .Some(mutant) }).try_explore(.{ name: name.clone() })
+        checks.push(verify.breaks(name, broken.verdict, .{}))
+    }
+    verify.assert_all_break(checks)
+}
+
+test "proof: the command line has known options, each one time and with its value" { prove("arguments", .Arguments) { arguments() } }
+test "proof: a size has a unit" { prove("sizes", .Size) { sizes() } }
+test "proof: a blob count is a number" { prove("numbers", .Number) { numbers() } }
+test "proof: a duplicate preference is a tree or a blob" { prove("preferences", .Preference) { preferences() } }
+test "proof: a file name matcher of each type has no path" { prove("name types", .Name) { name_types() } }
+test "proof: a glob is well formed" { prove("globs", .Name) { globs() } }
+test "proof: a blob id has 40 hex digits" { prove("blob ids", .BlobId) { blob_ids() } }
+test "proof: a replacement refers to groups that exist" { prove("group references", .GroupReference) { group_references() } }
+test "proof: a regular expression is well formed" { prove("regexes", .Regex) { regexes() } }
+test "proof: a strict tree has good modes, names, order and ids" { prove("trees", .Tree) { trees() } }
+test "proof: a strict commit has its headers in order" { prove("commits", .Commit) { commits() } }
+test "proof: a strict identity has an email address" { prove("identities", .Identity) { identities() } }
+test "proof: a strict identity has a date and a time zone" { prove("dates", .Date) { dates() } }
+test "proof: a strict tag has its headers in order" { prove("tags", .Tag) { tags() } }
