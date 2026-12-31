@@ -7,6 +7,7 @@ The first run downloads the jar and the repositories to `upstream`.
 
 import difflib
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -70,6 +71,8 @@ CASES = [
     (CLI, "example", "--strict-object-checking --strip-blobs-bigger-than 512B"),
     (CLI, "annotatedTagExample", "--strict-object-checking --strip-blobs-bigger-than 10B --no-blob-protection"),
     (None, "folder named .git", "--delete-files a --no-blob-protection"),
+    (CLI, "example/.git", "--strip-blobs-bigger-than 512B"),
+    (None, "alternate objects", "--delete-files a --no-blob-protection"),
     (None, "author without email", "--strict-object-checking --delete-files a --no-blob-protection"),
 ]
 
@@ -96,6 +99,10 @@ REFUSALS = [
 ]
 
 
+# On Windows the original writes a report to a file name with the `/` of the ref, and stops.
+FAILS_ON_WINDOWS = ["branchNameWithASlash"]
+
+
 def get_upstream():
     UPSTREAM.mkdir(exist_ok=True)
     if not SOURCES.exists():
@@ -112,6 +119,8 @@ def output_of(command):
 
 def normal(text, folder):
     text = text.replace(str(folder.resolve()), "DIR").replace(str(folder), "DIR")
+    if os.name == "nt":
+        text = text.replace("\\", "/")
     text = re.sub(r"\d{4}-\d\d-\d\d/\d\d-\d\d-\d\d", "TIME", text)
     text = re.sub(r"completed in [\d,]+ ms", "completed", text)
     text = re.sub(r"^bfg 1\..*", "bfg VERSION", text, flags=re.M)
@@ -143,13 +152,20 @@ def make_repo(repo, name):
     commit = add("commit", b"tree " + tree.encode() + b"\nauthor A" + email + b" 1 +0000\ncommitter A <a> 1 +0000\n\nm\n")
     subprocess.run(["git", "-C", str(repo), "update-ref", "refs/heads/main", commit], check=True)
     subprocess.run(["git", "-C", str(repo), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+    if name == "alternate objects":
+        (repo / "objects").rename(repo.parent / "shared")
+        (repo / "objects/info").mkdir(parents=True)
+        (repo / "objects/info/alternates").write_text("../../shared\n")
 
 
 def prepare(source, name, folder):
     repo = folder / "r.git"
     if source:
-        with zipfile.ZipFile(source / (name if name.endswith(".zip") else f"{name}.git.zip")) as z:
-            z.extractall(repo)
+        zip_name = name.removesuffix("/.git")
+        with zipfile.ZipFile(source / (name if name.endswith(".zip") else f"{zip_name}.git.zip")) as z:
+            z.extractall(repo if zip_name == name else repo / ".git")
+        if zip_name != name:
+            subprocess.run(["git", "-C", str(repo), "config", "core.bare", "false"], check=True)
     else:
         make_repo(repo, name)
     for file, text in FILES.items():
@@ -159,7 +175,10 @@ def prepare(source, name, folder):
 
 def run_on(program, options, repo):
     paths = {name: repo.parent / name for name in FILES}
-    return subprocess.run([*program, *(o.format(**paths) for o in options.split()), str(repo)], capture_output=True, text=True, errors="replace")
+    # On Windows `java` replaces `*` with the files of the current folder.
+    empty = repo.parent / "empty"
+    empty.mkdir()
+    return subprocess.run([*program, *(o.format(**paths) for o in options.split()), str(repo)], cwd=empty, capture_output=True, text=True, errors="replace")
 
 
 def observe(program, source, name, options, folder):
@@ -191,7 +210,8 @@ def compare(case):
             lines = difflib.unified_diff(java.get(key, "").splitlines(), blood.get(key, "").splitlines(), f"java {key}", f"blood {key}", lineterm="", n=0)
             problems += [line[:200] for line in list(lines)[:14]]
     if problems:
-        problems += [f"java stderr: {java_run.stderr[-300:]!r}", f"blood stderr: {blood_run.stderr[-300:]!r}"]
+        errors = [line for line in java_run.stderr.splitlines() if "Exception" in line or "Error" in line]
+        problems += [f"java stderr: {errors[:5]}", f"blood stderr: {blood_run.stderr[-300:]!r}"]
     changed = "object ids were changed" in java["output"]
     return f"{name} {options}", changed, problems
 
@@ -217,6 +237,8 @@ if __name__ == "__main__":
     JAVA = ["java", "-Dfile.encoding=UTF-8", "-jar", str(JAR)]
     BINARY = str(Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "bfg").resolve())
     get_upstream()
+    if os.name == "nt":
+        CASES = [case for case in CASES if case[1] not in FAILS_ON_WINDOWS]
     with ThreadPoolExecutor(4) as pool, ThreadPoolExecutor(4) as PAIRS:
         results = [*pool.map(compare, CASES), *pool.map(refuse, REFUSALS)]
     for title, changed, problems in results:
