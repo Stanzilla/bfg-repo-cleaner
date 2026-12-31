@@ -11,12 +11,12 @@ blood build
 
 ```
 blood test
-python3 parity.py path/to/bfg-1.15.0.jar
+python3 parity.py
 ```
 
-`blood test` includes a proof for each validation of the options, the expressions and the strict object checks. A proof gives the validation every list of words up to a fixed length, and compares each answer with the answer of the original. The proof does not cover longer inputs or other words. The words and the answers are in `verdicts_tests.blood`. To write that file again, run `java -cp path/to/bfg-1.15.0.jar Verdicts.java > verdicts_tests.blood`.
+`blood test` includes a proof for each validation of the options, the expressions and the strict object checks. A proof gives the validation every list of words up to a fixed length, and compares each answer with the answer of the original. The proof does not cover longer inputs or other words. The words and the answers of BFG 1.15.0 are in `verdicts_tests.blood`. To write that file again, use `Verdicts.java` from commit `9112800`.
 
-`parity.py` runs this program and a released BFG jar on the repositories in `sample-repos`. It compares the refs, the history, the reports and the printed output. It also gives both programs input that they must refuse, and makes sure that each one gives the reason and changes no ref. The case with 10,001 commits can take two minutes, because the jar is slow on it.
+`parity.py` runs this program and the original BFG 1.15.0 on the sample repositories of [upstream](https://github.com/rtyley/bfg-repo-cleaner). It needs Git, curl and Java 11 or newer, and the first run downloads the jar and the repositories. It compares the refs, the history, the reports and the printed output. It also gives both programs input that they must refuse, and makes sure that each one gives the reason and changes no ref. The case with 10,001 commits can take two minutes, because the jar is slow on it.
 
 ## Differences from the Scala version
 

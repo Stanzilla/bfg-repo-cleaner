@@ -1,4 +1,4 @@
-/// What the original BFG accepts. `Verdicts.java` writes this file.
+/// What BFG 1.15.0 accepts. The README tells how to write this file again.
 namespace bfg
 
 pub struct Verdicts {

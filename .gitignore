@@ -1,11 +1,4 @@
 *~
 .idea
-.idea_modules
-*.iml
-*.jar
-repo.git.zip
-**/.project
-**/.classpath
-**/.settings
-
 .DS_Store
+bfg-blood/upstream
