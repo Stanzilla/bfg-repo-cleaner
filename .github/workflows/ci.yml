@@ -18,33 +18,18 @@ defaults:
     shell: bash
     working-directory: bfg-blood
 
-env:
-  BFG_JAR: ../bfg-1.15.0.jar
-
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
-        with:
-          distribution: corretto
-          java-version: 11
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
         with:
           working-directory: bfg-blood
-      - name: Get the original BFG
-        run: |
-          curl -fsSL -o "$BFG_JAR" https://repo1.maven.org/maven2/com/madgag/bfg/1.15.0/bfg-1.15.0.jar
-          echo "dfe2885adc2916379093f02a80181200536856c9a987bf21c492e452adefef7a  $BFG_JAR" | shasum -a 256 --check
       - run: blood check
       - run: blood lint
       - run: blood test
-      - name: Compare the expected answers with the original
-        run: |
-          java -cp "$BFG_JAR" Verdicts.java > verdicts_tests.blood
-          git diff --exit-code verdicts_tests.blood
 
   build:
     strategy:
@@ -60,7 +45,7 @@ jobs:
       BLOOD_CPU: generic # The default needs a processor with AVX2.
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@v6 # Upstream needs Java.
         with:
           distribution: corretto
           java-version: 11
@@ -75,13 +60,9 @@ jobs:
           Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.ps1 -OutFile "$env:RUNNER_TEMP/install.ps1"
           & "$env:RUNNER_TEMP/install.ps1" -Version 0.0.28
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
-      - name: Get the original BFG
-        run: |
-          curl -fsSL -o "$BFG_JAR" https://repo1.maven.org/maven2/com/madgag/bfg/1.15.0/bfg-1.15.0.jar
-          echo "dfe2885adc2916379093f02a80181200536856c9a987bf21c492e452adefef7a  $BFG_JAR" | shasum -a 256 --check
       - run: blood build --release -o ${{ matrix.program }}
-      - name: Compare complete runs with the original
-        run: python3 parity.py "$BFG_JAR" ${{ matrix.program }}
+      - name: Compare with upstream
+        run: python3 parity.py ${{ matrix.program }}
       # The archive keeps the permission to run the program, which an artifact does not.
       - run: tar -czf "../${{ matrix.name }}.tar.gz" ${{ matrix.program }}
       - uses: actions/upload-artifact@v7

@@ -1,9 +1,12 @@
-"""Compares this port with a released BFG jar on the sample repositories, and on input that both must refuse.
+"""Compares this port with BFG 1.15.0 on the sample repositories of upstream, and on input that both must refuse.
 
-Usage: python3 parity.py BFG_JAR [BFG_BINARY]
+Usage: python3 parity.py [BFG_BINARY]
+
+The first run downloads the jar and the repositories to `upstream`.
 """
 
 import difflib
+import hashlib
 import re
 import subprocess
 import sys
@@ -13,8 +16,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-CLI = ROOT / "sample-repos/cli"
-LIBRARY = ROOT / "sample-repos/library"
+UPSTREAM = ROOT / "upstream"
+SOURCES = UPSTREAM / "sources"
+CLI = SOURCES / "bfg/src/test/resources/sample-repos"
+LIBRARY = SOURCES / "bfg-library/src/test/resources/sample-repos"
+JAR = UPSTREAM / "bfg-1.15.0.jar"
+JAR_URL = "https://repo1.maven.org/maven2/com/madgag/bfg/1.15.0/bfg-1.15.0.jar"
+JAR_SHA256 = "dfe2885adc2916379093f02a80181200536856c9a987bf21c492e452adefef7a"
 
 FILES = {
     "ids": "db59d8e3ef05f9a4ff33612967cdfba61540bf85\n86f9f252ed7fe3cf2446a0d3d330a60031f5704b\n",
@@ -86,6 +94,16 @@ REFUSALS = [
     (None, "no refs", "-D a --no-blob-protection", "Can't find any refs", "Can't find any refs"),
     (None, "folder named .git", "-D a --no-blob-protection --strict-object-checking", "invalid name '.git'", "the name '.git' is not permitted"),
 ]
+
+
+def get_upstream():
+    UPSTREAM.mkdir(exist_ok=True)
+    if not SOURCES.exists():
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", "v1.15.0", "-c", "advice.detachedHead=false", "https://github.com/rtyley/bfg-repo-cleaner.git", str(SOURCES)], check=True)
+    if not JAR.exists():
+        subprocess.run(["curl", "-fsSL", "-o", str(JAR), JAR_URL], check=True)
+    if hashlib.sha256(JAR.read_bytes()).hexdigest() != JAR_SHA256:
+        sys.exit(f"{JAR} is not the released jar. Delete it and try again.")
 
 
 def output_of(command):
@@ -196,8 +214,9 @@ def refuse(case):
 
 
 if __name__ == "__main__":
-    JAVA = ["java", "-Dfile.encoding=UTF-8", "-jar", str(Path(sys.argv[1]).resolve())]
-    BINARY = str(Path(sys.argv[2] if len(sys.argv) > 2 else ROOT / "bfg").resolve())
+    JAVA = ["java", "-Dfile.encoding=UTF-8", "-jar", str(JAR)]
+    BINARY = str(Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "bfg").resolve())
+    get_upstream()
     with ThreadPoolExecutor(4) as pool, ThreadPoolExecutor(4) as PAIRS:
         results = [*pool.map(compare, CASES), *pool.map(refuse, REFUSALS)]
     for title, changed, problems in results:
