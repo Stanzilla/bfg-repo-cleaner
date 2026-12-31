@@ -197,12 +197,23 @@ def observe(program, source, name, options, folder):
     return seen, run
 
 
+def observe_original(source, name, options):
+    # On Windows, writing an object sometimes fails in the original, because its threads write at the same time.
+    for _ in range(5):
+        with tempfile.TemporaryDirectory() as folder:
+            seen, run = observe(JAVA, source, name, options, Path(folder))
+        if "Unable to create new object" not in run.stderr:
+            break
+        print("The original could not write an object:", name, options)
+    return seen, run
+
+
 def compare(case):
     source, name, options = case
     # Each program has its own folder, so they can run at the same time.
-    with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
-        java_job = PAIRS.submit(observe, JAVA, source, name, options, Path(a))
-        blood, blood_run = observe([BINARY], source, name, options, Path(b))
+    with tempfile.TemporaryDirectory() as folder:
+        java_job = PAIRS.submit(observe_original, source, name, options)
+        blood, blood_run = observe([BINARY], source, name, options, Path(folder))
         java, java_run = java_job.result()
     problems = []
     for key in sorted(java.keys() | blood.keys()):
