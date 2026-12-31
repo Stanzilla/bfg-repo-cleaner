@@ -20,15 +20,18 @@ python3 parity.py
 
 ## Speed
 
-These are single runs on an ARM64 Mac:
+The port is faster than BFG 1.15.0 on these repositories. Each time is the fastest of three or more runs on an Apple M3 Pro. The two programs ran in turn, and gave the same refs.
 
-| Task | This port | Alternative |
+| Task | This port | BFG 1.15.0 |
 | --- | --- | --- |
-| Delete a file from 607 commits | 3 s | `git filter-branch`: 56 s |
-| `-b 50K` on 607 commits | 0.4 s | Scala version: 1.5 s |
-| `-b 50K` on 7,167 commits with a 257 MiB pack | 64 s, 90 MB of memory | Scala version: 24 s, 2.4 GB of memory |
+| `-b 50K` on 607 commits | 0.1 s | 1.4 s |
+| `--replace-text` on 607 commits | 0.2 s | 2.4 s |
+| `-b 50K` on 7,167 commits with a 257 MiB pack | 1.7 s, 0.3 GB of memory | 21.5 s, 2.4 GB of memory |
+| `--replace-text` on the same 7,167 commits | 3.4 s, 0.9 GB of memory | 29.4 s, 1.9 GB of memory |
+| `-D *.md` on the same 7,167 commits | 1.9 s | 11.1 s |
+| `--convert-to-git-lfs *.png` on the same 7,167 commits | 1.4 s | 8.2 s |
 
-The port is slower on large repositories, because Blood's Git package opens a pack file again for each part that it reads.
+To delete one file from the 607 commits, the port needs 0.2 s. In a single run, `git filter-branch` needed 56 s.
 
 ## Release
 
@@ -41,6 +44,7 @@ CI then runs all checks, attests the three programs and publishes them as a GitH
 
 - The exit code is 1 after an error. The Scala version often exits with 0.
 - `Total size (unpacked)` counts every blob. The Scala version counts blobs of equal size only once.
+- New objects go to one packfile, and not to a file for each object.
 - `cache-stats.txt` is not written, because it describes the JVM caches.
 - Regular expressions run on the Blood engine. `(?i)` ignores case for all letters, not only ASCII letters. The flags `x`, `u`, `d` and `U`, nested character classes, `&&`, octal escapes and references to groups that do not exist give an error.
 - Negative sizes and counts give an error, and so does a value for an option that takes none, such as `--private=no`. The Scala version accepts them.
