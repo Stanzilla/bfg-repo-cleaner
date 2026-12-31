@@ -4,7 +4,7 @@ Package {
     version: "2.0.0"
     toolchain: "0.0.28"
     entry: "bfg.main"
-    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
     deps: [
         Dep { name: "regex", source: .Blood }
         Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }

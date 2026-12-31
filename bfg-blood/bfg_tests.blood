@@ -1,5 +1,13 @@
 namespace bfg
 
+/// `line` after the replacement that `rule` describes.
+priv fn replaced(rule: str, line: str) -> str fails { Stop } {
+    let r = parse_replacement_line(rule)?
+    let .Pattern { engine } = r.find else { return replace_text([r.clone()], line)? ?? line.clone() }
+    let scratch = engine.scratch()
+    replace_pattern(engine, r.parts, line, mut scratch)? ?? line.clone()
+}
+
 test "regular expressions replace text as Java does" {
     // The expected values are the output of `Matcher.replaceAll` in Java 11.
     let cases: Vec<(str, str, str, str)> = [
@@ -49,7 +57,7 @@ test "regular expressions replace text as Java does" {
     ]
     let wrong: Vec<str> = []
     for (expression, replacement, text, expected) in cases {
-        let actual = parse_replacement_line("regex:$expression==>$replacement")?.apply(text)?
+        let actual = replaced("regex:$expression==>$replacement", text)?
         if actual != expected { wrong.push("$expression on $text gives $actual, not $expected") }
     }
     assert wrong == []
@@ -69,13 +77,13 @@ test "expressions that would act differently from Java are refused" {
 }
 
 test "a replacement line has a type, an expression and a replacement" {
-    assert parse_replacement_line("p.ss")?.apply("p.ss pass")? == "***REMOVED*** pass"
-    assert parse_replacement_line("a$$1==>$$1\\")?.apply("a$$1")? == "$$1\\"
-    assert parse_replacement_line("a==>")?.apply("banana")? == "bnn"
-    assert parse_replacement_line("==>==>x")?.apply("a==>b")? == "axb"
+    assert replaced("p.ss", "p.ss pass")? == "***REMOVED*** pass"
+    assert replaced("a$$1==>$$1\\", "a$$1")? == "$$1\\"
+    assert replaced("a==>", "banana")? == "bnn"
+    assert replaced("==>==>x", "a==>b")? == "axb"
     assert try { let _ = parse_replacement_line("glob:[/]")?; false } catch { Stop { .. } => true }
-    assert parse_replacement_line("glob:pass*")?.apply("password=1\n")? == "***REMOVED***"
-    assert parse_replacement_line("glob:pass*")?.apply("my password\n")? == "my password\n"
+    assert replaced("glob:pass*", "password=1\n")? == "***REMOVED***"
+    assert replaced("glob:pass*", "my password\n")? == "my password\n"
 }
 
 test "text keeps its line breaks, and each line is matched alone" {

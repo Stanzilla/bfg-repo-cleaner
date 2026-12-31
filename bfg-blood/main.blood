@@ -97,7 +97,7 @@ priv fn read_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
     text.lines()
 }
 
-priv fn find_large_blobs(mut db: Db, o: Options) -> std.Set<git.Oid> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+priv fn find_large_blobs(mut db: Db, o: Options) -> std.Set<git.Oid> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
     let ids: std.Set<git.Oid> = std.Set.new()
     if o.bigger_than is .None && o.biggest is .None { return ids }
     let timer = std.time.Timer.start()
@@ -123,7 +123,7 @@ priv fn find_large_blobs(mut db: Db, o: Options) -> std.Set<git.Oid> needs { std
     ids
 }
 
-priv fn make_rules(mut db: Db, move o: Options) -> Rules needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+priv fn make_rules(mut db: Db, o: Options) -> Rules needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
     let strip_ids: std.Set<git.Oid> = std.Set.new()
     if o.ids_file is .Some(file) {
         for line in read_lines(file)? {
@@ -136,7 +136,7 @@ priv fn make_rules(mut db: Db, move o: Options) -> Rules needs { std.sys.Fs, std
     if o.replace_text is .Some(file) {
         let replacements: Vec<Replacement> = []
         for line in read_lines(file)? { if !line.trim().is_empty() { replacements.push(parse_replacement_line(line)?) } }
-        if !replacements.is_empty() { text = .Some(TextRules { replacements, filters: std.mem.take(mut o.filters), size_threshold: o.size_threshold }) }
+        if !replacements.is_empty() { text = .Some(TextRules { replacements, filters: o.filters.clone(), size_threshold: o.size_threshold }) }
     }
     let lfs: Option<Lfs> = .None
     if o.lfs is .Some(glob) { lfs = .Some(Lfs { glob: glob.clone(), files: name_matcher("glob:$glob")? }) }
@@ -144,7 +144,7 @@ priv fn make_rules(mut db: Db, move o: Options) -> Rules needs { std.sys.Fs, std
     let private_data = o.private_data || o.delete_files is .Some(_) || o.delete_folders is .Some(_) || text is .Some(_)
     Rules {
         strip_ids, large_blobs, private_data, text, lfs,
-        delete_files: std.mem.take(mut o.delete_files), delete_folders: std.mem.take(mut o.delete_folders),
+        delete_files: o.delete_files.clone(), delete_folders: o.delete_folders.clone(),
         prefer_folder: o.prefer_folder, strict: o.strict,
     }
 }
@@ -189,7 +189,7 @@ priv fn was_processed_before(mut db: Db, refs: Vec<RefTip>) -> bool needs { std.
     false
 }
 
-priv fn clean_history(mut db: Db, rules: Rules, refs: Vec<RefTip>, protected: Vec<Protected>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+priv fn clean_history(mut db: Db, rules: Rules, refs: Vec<RefTip>, protected: Vec<Protected>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
     say_refs(mut db, refs)?
     let dir = report_dir(db)?
     say_protection(mut db, rules, protected, dir)?
@@ -206,6 +206,14 @@ priv fn clean_history(mut db: Db, rules: Rules, refs: Vec<RefTip>, protected: Ve
     let trees: Vec<git.Oid> = []
     for p in protected { if p.is_tree { trees.push(p.content) } }
     let cleaner = Cleaner.new(trees)
+    if rules.text is .Some(_) {
+        let roots: Vec<git.Oid> = []
+        for id in commits {
+            let raw = db.read(id)?.data
+            roots.push(db.tree_of(id, raw)?)
+        }
+        cleaner.clean_all_texts(mut db, rules, move roots)?
+    }
     for id in commits { let _ = cleaner.clean(mut db, rules, id)? }
     say("Cleaning commits completed in ${grouped(timer.elapsed_ms())} ms.")?
 
@@ -219,6 +227,7 @@ priv fn clean_history(mut db: Db, rules: Rules, refs: Vec<RefTip>, protected: Ve
         updates.push((RefTip { name: r.name.clone(), id: r.id, symbolic: false }, id))
     }
     if updates.is_empty() { return say("\nBFG aborting: No refs to update - no dirty commits found??\n")? }
+    db.save()?
     say(title("Updating ${plural(updates.len(), "Ref")}"))?
     say(format_table(["Ref", "Before", "After"], rows))?
     let ref_timer = std.time.Timer.start()
@@ -227,37 +236,19 @@ priv fn clean_history(mut db: Db, rules: Rules, refs: Vec<RefTip>, protected: Ve
     say_results(mut db, cleaner, commits, dir)?
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { Stop } {
-    let usage = "bfg $VERSION\n$USAGE"
-    if args.is_empty() { return say(usage)? }
-    let o = parse_options(args)?
-    if o.version { return say("bfg $VERSION")? }
-    let path = o.path ?? "."
-    let .Some(git_dir) = resolve_git_dir(path) else {
-        say(usage)?
-        fail Stop { why: "Aborting : $path is not a valid Git repository." }
-    }
-    say("\nUsing repo : $git_dir\n")?
+/// Cleans the repository. If it needs a prune first, this only returns `true`. Windows can't delete packs that are open.
+priv fn clean_repository(git_dir: str, o: Options, pruned: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
     let db = open_db(git_dir)?
+    defer Db.close(move db)
     let refs = db.refs()?
     if refs.is_empty() { fail Stop { why: "Can't find any refs in repo at $git_dir" } }
-    if was_processed_before(mut db, refs)? {
-        say("\nThis repo has been processed by The BFG before! Will prune repo before proceeding - to avoid unnecessary cleaning work on unused objects...")?
-        let gc = std.sys.command("git")
-        for a in ["-C", git_dir.clone(), "gc", "--quiet"] { std.sys.arg(mut gc, a) }
-        let _ = std.sys.Process.run(gc) catch {
-            std.sys.IoError { path: failed, kind } => fail io_stop("run", failed, kind)
-            std.sys.Nonzero { output } => fail Stop { why: "git gc failed: ${output.stderr}" }
-        }
-        say("Completed prune of old objects - will now proceed with the main job!\n")?
-        db = open_db(git_dir)?
-    }
-    let revisions = std.mem.take(mut o.protect)
-    let rules = make_rules(mut db, move o)?
+    if !pruned { if was_processed_before(mut db, refs)? { return true } }
+    let revisions = o.protect
+    let rules = make_rules(mut db, o)?
     let no_work = rules.strip_ids.is_empty() && rules.large_blobs.is_empty() && rules.delete_files is .None && rules.delete_folders is .None
         && rules.text is .None && rules.lfs is .None && rules.prefer_folder is .None
     if no_work {
-        say(usage)?
+        say("bfg $VERSION\n$USAGE")?
         fail Stop { why: "Please specify tasks for The BFG" }
     }
     let protected = find_protected(mut db, revisions)?
@@ -269,10 +260,33 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, st
     }
     say("Found ${fixed.len()} objects to protect")?
     clean_history(mut db, rules, refs, protected)?
+    false
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process } fails { Stop } {
+    if args.is_empty() { return say("bfg $VERSION\n$USAGE")? }
+    let o = parse_options(args)?
+    if o.version { return say("bfg $VERSION")? }
+    let path = o.path ?? "."
+    let .Some(git_dir) = resolve_git_dir(path) else {
+        say("bfg $VERSION\n$USAGE")?
+        fail Stop { why: "Aborting : $path is not a valid Git repository." }
+    }
+    say("\nUsing repo : $git_dir\n")?
+    if !clean_repository(git_dir, o, false)? { return }
+    say("\nThis repo has been processed by The BFG before! Will prune repo before proceeding - to avoid unnecessary cleaning work on unused objects...")?
+    let gc = std.sys.command("git")
+    for a in ["-C", git_dir.clone(), "gc", "--quiet"] { std.sys.arg(mut gc, a) }
+    let _ = std.sys.Process.run(gc) catch {
+        std.sys.IoError { path: failed, kind } => fail io_stop("run", failed, kind)
+        std.sys.Nonzero { output } => fail Stop { why: "git gc failed: ${output.stderr}" }
+    }
+    say("Completed prune of old objects - will now proceed with the main job!\n")?
+    let _ = clean_repository(git_dir, o, true)?
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         try {
             run(std.os.args())?
             0
