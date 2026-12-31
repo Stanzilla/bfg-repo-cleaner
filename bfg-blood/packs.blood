@@ -91,6 +91,23 @@ pub fn Packs.add_dir(mut p: Packs, dir: str) needs { std.sys.Fs } fails { git.Er
     }
 }
 
+/// Reads the packs with many small objects into memory on all cores, because reading them page by page takes longer.
+pub fn Packs.load(p: Packs) needs { std.tasks.Tasks } {
+    for pack in p.all.view_linear() {
+        let data = pack.data.view_of()
+        if data.len() > 1_073_741_824 || data.len() / 8192 > pack.count { continue }
+        let _ = std.tasks.par_map_dynamic(parts(data.len(), 1_048_576), 1) { part =>
+            let sum: u64 = 0
+            let at = part.0
+            while at < part.1 {
+                sum += data[at].to_u64()
+                at += 4096
+            }
+            sum
+        }
+    }
+}
+
 pub fn Packs.len(p: Packs) -> u64 { p.all.len_linear() }
 
 pub fn Packs.is_unused(p: Packs, pack: u64) -> bool { p.all.view_linear()[pack].unused }
@@ -382,6 +399,14 @@ priv struct NewObject {
     len: u64
     /// Where the object starts, in the pack.
     start: u64
+    /// Whether the object is still in `waiting`, at the index `at`.
+    waits: bool = false
+}
+
+priv struct Waiting {
+    id: git.Oid
+    kind: git.ObjectKind
+    data: Vec<u8>
 }
 
 /// The pack with the objects that this run makes. Git sees them after `NewPack.finish`.
@@ -396,6 +421,9 @@ pub struct NewPack {
     tail: std.bytes.Bytes
     written: u64 = 0
     finished: bool = false
+    /// Objects that are not compressed yet, and their size in bytes.
+    waiting: Vec<Waiting> = []
+    waiting_bytes: u64 = 0
 }
 
 pub fn NewPack.new(dir: str) -> NewPack {
@@ -418,8 +446,27 @@ pub fn pack_object(id: git.Oid, kind: git.ObjectKind, data: [u8]) -> Packed {
 
 pub fn NewPack.has(p: NewPack, id: git.Oid) -> bool { p.objects.contains(id) }
 
+/// Adds an object that is compressed later, together with others, on all cores.
+pub fn NewPack.add_later(mut p: NewPack, id: git.Oid, kind: git.ObjectKind, data: [u8]) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if p.has(id) { return }
+    p.objects.insert(id, NewObject { kind, size: data.len(), crc: 0, at: p.waiting.len(), len: 0, start: 0, waits: true })
+    p.waiting.push(Waiting { id, kind, data: data.to_vec() })
+    p.waiting_bytes += data.len()
+    if p.waiting.len() >= 1024 || p.waiting_bytes > 33_554_432 { p.compress()? }
+}
+
+priv fn NewPack.compress(mut p: NewPack) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let packed = std.tasks.par_map_dynamic(p.waiting, 16) { w => pack_object(w.id, w.kind, w.data) }
+    p.waiting = []
+    p.waiting_bytes = 0
+    for object in packed { p.append(object)? }
+}
+
 pub fn NewPack.add(mut p: NewPack, object: Packed) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if p.has(object.id) { return }
+    if !p.has(object.id) { p.append(object)? }
+}
+
+priv fn NewPack.append(mut p: NewPack, object: Packed) needs { std.sys.Fs } fails { std.sys.IoError } {
     if p.ids.is_empty() { p.tail.push_bytes([0; 12]) }
     let start = p.written + p.tail.len()
     let from = p.tail.len()
@@ -464,6 +511,7 @@ pub fn NewPack.header(p: NewPack, id: git.Oid) -> Option<git.object.Header> {
 
 pub fn NewPack.read(p: NewPack, id: git.Oid) -> git.object.Object needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let .Some(o) = p.objects.get_cloned(id) else { fail git.Error.ObjectNotFound }
+    if o.waits { return git.object.Object { kind: o.kind, data: p.waiting[o.at].data.clone() } }
     let raw = std.bytes.Bytes.new()
     if o.at >= p.written { raw.push_bytes(p.tail.view_of()[o.at - p.written..o.at - p.written + o.len]) } else {
         let fd = std.sys.Fs.open(p.path, .Read)?
@@ -477,10 +525,12 @@ pub fn NewPack.read(p: NewPack, id: git.Oid) -> git.object.Object needs { std.sy
 pub fn NewPack.with_prefix(p: NewPack, prefix: str, mut out: std.Set<git.Oid>) {
     let .Some(first) = first_byte(prefix) else { return }
     for id in p.by_byte[first.to_u64()] { if id.matches_prefix(prefix) { let _ = out.insert(id) } }
+    for w in p.waiting { if w.id.matches_prefix(prefix) { let _ = out.insert(w.id) } }
 }
 
 /// Completes the pack and writes its index.
-pub fn NewPack.finish(mut p: NewPack) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn NewPack.finish(mut p: NewPack) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    p.compress()?
     if p.ids.is_empty() { return }
     p.flush()?
     let head = std.bytes.Bytes.new()

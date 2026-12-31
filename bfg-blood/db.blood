@@ -147,10 +147,10 @@ priv fn write_and_close(move fd: std.os.Fd, data: [u8]) needs { std.sys.Fs } fai
 }
 
 /// Stores an object, unless the repository has it already.
-pub fn Db.insert(mut db: Db, kind: git.ObjectKind, data: [u8]) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+pub fn Db.insert(mut db: Db, kind: git.ObjectKind, data: [u8]) -> git.Oid needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     let id = git.Oid.hash_object(.Sha1, kind, data)
     if db.objects.has(id) { return id }
-    db.add(pack_object(id, kind, data))?
+    db.objects.new_pack.add_later(id, kind, data) catch { std.sys.IoError { path, kind: failure } => fail io_stop("write", path, failure) }
     id
 }
 
@@ -159,7 +159,7 @@ pub fn Db.add(mut db: Db, object: Packed) needs { std.sys.Fs } fails { Stop } {
 }
 
 /// Makes the new objects visible to Git.
-pub fn Db.save(mut db: Db) needs { std.sys.Fs } fails { Stop } {
+pub fn Db.save(mut db: Db) needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     db.objects.new_pack.finish() catch { std.sys.IoError { path, kind } => fail io_stop("write", path, kind) }
 }
 

@@ -240,6 +240,7 @@ priv fn clean_history(mut db: Db, rules: Rules, refs: Vec<RefTip>, protected: Ve
 priv fn clean_repository(git_dir: str, o: Options, pruned: Option<std.Set<git.Oid>>) -> Option<std.Set<git.Oid>> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
     let db = open_db(git_dir)?
     defer Db.close(move db)
+    db.objects.packs.load()
     let refs = db.refs()?
     if refs.is_empty() { fail Stop { why: "Can't find any refs in repo at $git_dir" } }
     if pruned is .None { if was_processed_before(mut db, refs)? { return .Some(db.unpacked()) } }
