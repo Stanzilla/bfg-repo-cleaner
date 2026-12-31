@@ -62,7 +62,7 @@ priv fn find_dirt(mut db: Db, before: git.Oid, after: Option<git.Oid>, folder: s
         if new_id == Option.Some(e.id) { continue }
         let path = "$folder${decode_guess(e.name)}"
         if e.is_tree() { find_dirt(mut db, e.id, new_id, "$path/", mut out)? } else {
-            out.push(Dirt { path, entry: Entry { mode: e.mode, name: e.name.clone(), id: e.id }, new_id })
+            out.push(Dirt { path, entry: e.clone(), new_id })
         }
     }
 }
@@ -165,7 +165,9 @@ priv fn say_history(c: Cleaner, commits: Vec<git.Oid>, dirty_trees: Vec<bool>) n
     for (name, place) in [("First modified commit", first), ("Last dirty commit", last)] {
         if place is .Some(i) { rows.push([name.clone(), commits[i].short_hex(8), c.cleaned(commits[i]).short_hex(8)]) }
     }
-    if !rows.is_empty() { std.sys.Stdio.write_out(format_table(["", "Before", "After"], rows)) catch { std.sys.IoError { path, kind } => fail io_stop("write to", path, kind) } }
+    if rows.is_empty() { return }
+    let table = format_table(["", "Before", "After"], rows)
+    say(table[0..table.len() - 1])?
 }
 
 priv fn say_files(mut db: Db, c: Cleaner, deleted: bool, dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
@@ -174,7 +176,7 @@ priv fn say_files(mut db: Db, c: Cleaner, deleted: bool, dir: str) needs { std.s
         if change.after is .None != deleted { continue }
         let list: Vec<FileChange> = []
         if by_name.remove(change.name) is .Some(known) { list = move known }
-        list.push(FileChange { name: change.name.clone(), before: change.before, after: change.after })
+        list.push(change.clone())
         by_name.insert(change.name.clone(), move list)
     }
     if by_name.is_empty() { return }

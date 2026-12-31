@@ -88,10 +88,9 @@ priv fn keep_last_of_each_name(entries: Vec<Entry>) -> Vec<Entry> {
     let place: Map<Vec<u8>, u64> = Map.new()
     let out: Vec<Entry> = []
     for e in entries {
-        let copy = Entry { mode: e.mode, name: e.name.clone(), id: e.id }
-        if place.get_cloned(e.name) is .Some(i) { out[i] = move copy } else {
+        if place.get_cloned(e.name) is .Some(i) { out[i] = e.clone() } else {
             place.insert(e.name.clone(), out.len())
-            out.push(move copy)
+            out.push(e.clone())
         }
     }
     out
@@ -102,12 +101,11 @@ priv fn keep_preferred_of_each_name(entries: Vec<Entry>, prefer_folder: bool) ->
     let out: Vec<Entry> = []
     let preferred = if prefer_folder { MODE_TREE } else { MODE_FILE }
     for e in entries {
-        let copy = Entry { mode: e.mode, name: e.name.clone(), id: e.id }
         if place.get_cloned(e.name) is .Some(i) {
-            if e.mode == preferred && out[i].mode != preferred { out[i] = move copy }
+            if e.mode == preferred && out[i].mode != preferred { out[i] = e.clone() }
         } else {
             place.insert(e.name.clone(), out.len())
-            out.push(move copy)
+            out.push(e.clone())
         }
     }
     out
@@ -145,7 +143,7 @@ priv fn Cleaner.clean_tree(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid
     }
     if !changed { return c.remember(id, id) }
     for e in move new_blobs { out.push(move e) }
-    for e in keep_last_of_each_name(others) { out.push(Entry { mode: e.mode, name: e.name.clone(), id: e.id }) }
+    for e in move keep_last_of_each_name(others) { out.push(move e) }
     out.sort_by { a, b => tree_order(a, b) }
     let raw = format_tree(out)
     if rules.strict { check_tree(raw) catch { Stop { why } => fail Stop { why: "The new tree for ${id.to_hex()} is not valid: $why" } } }
