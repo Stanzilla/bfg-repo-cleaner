@@ -69,7 +69,9 @@ pub fn Cleaner.cleaned(c: Cleaner, id: git.Oid) -> git.Oid { c.ids.get_cloned(id
 pub fn Cleaner.is_dirty(c: Cleaner, id: git.Oid) -> bool { c.cleaned(id) != id }
 
 priv fn Cleaner.remember(mut c: Cleaner, old: git.Oid, id: git.Oid) -> git.Oid {
-    c.ids.insert(old, id)
+    // `old` is known here only if it is itself the result of cleaning an object that its message names.
+    // A result is final, so a second run does not change the commits of the first run.
+    if !c.ids.contains(old) { c.ids.insert(old, id) }
     c.ids.insert(id, id)
     id
 }
