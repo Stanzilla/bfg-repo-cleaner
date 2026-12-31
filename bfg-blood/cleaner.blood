@@ -197,19 +197,106 @@ priv fn TextRules.includes(t: TextRules, name: str) -> bool fails { Stop } {
     included
 }
 
+/// The new blob for a text file, or `.None` when it stays as it is.
+priv fn TextRules.clean(t: TextRules, objects: Objects, mut reader: Reader, id: git.Oid, name: str) -> Option<Packed> needs { std.sys.Fs } fails { Stop } {
+    if !t.includes(name)? || objects.header(id)?.size >= t.size_threshold { return .None }
+    let raw = objects.read(mut reader, id)?.data
+    let .Some(codec) = text_codec(raw) else { return .None }
+    let text = if codec is .Utf8 { std.text.from_utf8_lossy(raw) } else { latin1_to_str(raw) }
+    let .Some(clean) = replace_text(t.replacements, text)? else { return .None }
+    let data = codec.encode(clean)
+    .Some(pack_object(git.Oid.hash_object(.Sha1, .Blob, data), .Blob, data))
+}
+
 priv fn Cleaner.clean_text(mut c: Cleaner, mut db: Db, rules: TextRules, move key: FileKey, name: str) -> git.Oid needs { std.sys.Fs } fails { Stop } {
     if c.texts.get_cloned(key) is .Some(known) { return known }
+    let object = rules.clean(db.objects, mut db.reader, key.id, name)?
+    c.remember_text(mut db, move key, move object)?
+}
+
+priv fn Cleaner.remember_text(mut c: Cleaner, mut db: Db, move key: FileKey, move object: Option<Packed>) -> git.Oid needs { std.sys.Fs } fails { Stop } {
     let id = key.id
-    if rules.includes(name)? && db.header(id)?.size < rules.size_threshold {
-        let raw = db.read(id)?.data
-        if text_codec(raw) is .Some(codec) {
-            let text = if codec is .Utf8 { std.text.from_utf8_lossy(raw) } else { latin1_to_str(raw) }
-            if replace_text(rules.replacements, text)? is .Some(clean) { id = db.insert(.Blob, codec.encode(clean))? }
-        }
+    if object is .Some(new) {
+        id = new.id
+        if !db.objects.has(id) { db.add(new)? }
     }
     c.texts.insert(FileKey { name: key.name.clone(), mode: key.mode, id }, id)
     c.texts.insert(move key, id)
     id
+}
+
+/// What one thread found in some folders, or did to some files.
+priv struct Found {
+    folders: Vec<git.Oid> = []
+    files: Vec<FileKey> = []
+}
+
+priv struct Cleaned {
+    objects: Vec<Option<Packed>> = []
+    error: Option<Stop> = .None
+}
+
+/// The files and the folders in `folders` that the rules do not delete. Unreadable folders are left for `clean_tree`.
+priv fn look_in(objects: Objects, rules: Rules, folders: [git.Oid]) -> Found needs { std.sys.Fs } {
+    let out = Found {}
+    let reader = Reader.new()
+    for id in folders {
+        let raw = objects.read(mut reader, id) catch { Stop { .. } => continue }
+        for e in parse_tree(raw.data) catch { _ => continue } {
+            if e.is_tree() { out.folders.push(e.id) } else if e.is_blob() && !rules.strip_ids.contains(e.id) && !rules.large_blobs.contains(e.id) {
+                out.files.push(FileKey { name: e.name.clone(), mode: e.mode, id: e.id })
+            }
+        }
+    }
+    out
+}
+
+/// Cleans the text files in `trees` on all cores, so that `clean_tree` finds the results.
+pub fn Cleaner.clean_all_texts(mut c: Cleaner, mut db: Db, rules: Rules, move trees: Vec<git.Oid>) needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    let .Some(text) = rules.text else { return }
+    let seen: std.Set<git.Oid> = std.Set.new()
+    let files: std.Set<FileKey> = std.Set.new()
+    let level = move trees
+    while !level.is_empty() {
+        level.retain { id => !c.ids.contains(id) && !seen.contains(id) }
+        let next: Vec<git.Oid> = []
+        for id in level { if seen.insert(id) { next.push(id) } }
+        level = []
+        let found = std.tasks.par_map_dynamic(parts(next.len(), 256), 1) { part => look_in(db.objects, rules, next.view_of()[part.0..part.1]) }
+        for f in move found {
+            for id in f.folders { level.push(id) }
+            for key in move f.files { let _ = files.insert(move key) }
+        }
+    }
+    // Files that are close together in a pack are often made from each other.
+    let order: Vec<(u64, FileKey)> = []
+    for key in files.items_view() { order.push((if db.objects.packs.locate(key.id) is .Some(place) { place.at } else { 0 }, key.clone())) }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    for (from, to) in parts(order.len(), 8192) {
+        let batch = order.view_of()[from..to]
+        let pieces = parts(batch.len(), 128)
+        let done = std.tasks.par_map_dynamic(pieces, 1) { piece => clean_files(db.objects, rules, text, batch[piece.0..piece.1]) }
+        for i in 0..done.len() {
+            if done[i].error is .Some(error) { fail Stop { why: error.why.clone() } }
+            for k in 0..done[i].objects.len() { let _ = c.remember_text(mut db, batch[pieces[i].0 + k].1.clone(), done[i].objects[k].clone())? }
+        }
+    }
+}
+
+priv fn clean_files(objects: Objects, rules: Rules, text: TextRules, files: [(u64, FileKey)]) -> Cleaned needs { std.sys.Fs } {
+    let out = Cleaned {}
+    let reader = Reader.new()
+    for file in files {
+        let name = decode_guess(file.1.name)
+        try {
+            let deleted = if rules.delete_files is .Some(m) { m.matches(name)? } else { false }
+            out.objects.push(if deleted { .None } else { text.clean(objects, mut reader, file.1.id, name)? })
+        } catch { Stop { why } => {
+            out.error = .Some(Stop { why })
+            return out
+        } }
+    }
+    out
 }
 
 /// Copies a blob to the Git LFS store and returns the id of the pointer that replaces it.
@@ -254,11 +341,11 @@ priv fn Cleaner.clean_message(mut c: Cleaner, mut db: Db, rules: Rules, message:
     let copied: u64 = 0
     for (from, to) in id_words(message) {
         let word = message[from..to]
-        let .Some(old) = db.unique(word)? else { continue }
+        let .Some(old) = db.unique(word) else { continue }
         let new_id = c.clean(mut db, rules, old)?
         if new_id == old { continue }
         out.push(message[copied..from])
-        out.push(db.abbreviate(new_id, to - from)?)
+        out.push(db.abbreviate(new_id, to - from))
         if !rules.private_data { out.push(" [formerly $word]") }
         copied = to
     }

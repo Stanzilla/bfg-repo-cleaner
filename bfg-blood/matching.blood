@@ -15,6 +15,8 @@ pub enum Part {
 pub struct Replacement {
     pub find: Matcher
     pub parts: Vec<Part>
+    /// Whether a match in a line is also a match in the whole text, because nothing around it can matter.
+    local: bool = false
 }
 
 const TERMINATORS: str = r"\r\x{85}\x{2028}\x{2029}"
@@ -381,29 +383,47 @@ pub fn parse_replacement_line(line: str) -> Replacement fails { Stop } {
         return Replacement { find: Matcher.Literal { text }, parts: [Part.Text { text: replacement }] }
     }
     let translated = if kind == "glob" { Translated { pattern: "${translate_glob(text)?}${end_of_input()}" } } else { translate_regex(text)? }
-    Replacement { find: Matcher.Pattern { engine: compile(translated.pattern, text)? }, parts: parse_replacement(replacement, translated)? }
+    Replacement { find: Matcher.Pattern { engine: compile(translated.pattern, text)? }, parts: parse_replacement(replacement, translated)?, local: is_local(translated.pattern) }
 }
 
-pub fn Replacement.apply(r: Replacement, line: str) -> str fails { Stop } {
-    let engine = match r.find {
-        .Literal { text } => {
-            let .Text { text: with } = r.parts[0] else { return line.clone() }
-            return line.replace(text, with)
+/// Whether `pattern` has no anchor, no look-around and no possessive part.
+priv fn is_local(pattern: str) -> bool {
+    let p: [u8] = pattern
+    let i: u64 = 0
+    while i < p.len() {
+        let before: u8 = if i > 0 { p[i - 1] } else { 0 }
+        let next: u8 = if i + 1 < p.len() { p[i + 1] } else { 0 }
+        match p[i] {
+            '\\' => {
+                if "AbBGzZ".contains(pattern[i + 1..char_end(pattern, i + 1)]) { return false }
+                i += 1
+            }
+            '$' => return false
+            '^' if before != '[' => return false
+            '+' if before == '+' || before == '*' || before == '?' || before == '}' => return false
+            '(' if next == '?' => if i + 2 >= p.len() || (p[i + 2] != ':' && p[i + 2] != 'i') { return false }
+            _ => {}
         }
-        .Pattern { engine } => engine
+        i += 1
     }
+    true
+}
+
+/// `line` with each match of `engine` replaced by `parts`, or `.None` when nothing matches.
+priv fn replace_pattern(engine: regex.PcreMatcher, parts: Vec<Part>, line: str, mut scratch: regex.PcreScratch) -> Option<str> fails { Stop } {
     let out = ""
-    let scratch = engine.scratch()
     let copied: u64 = 0
     let at: u64 = 0
+    let found = false
     while at <= line.len() {
         let hit = engine.try_captures_at_scratch(line, at, mut scratch) catch {
             regex.MatchLimitExceeded { .. } => fail Stop { why: "A regular expression in the replacement file is too complex for a line of ${line.len()} bytes" }
         }
         let .Some(groups) = hit else { break }
         let .Some(whole) = groups[0] else { break }
+        found = true
         out.push(line[copied..whole.lo])
-        for part in r.parts {
+        for part in parts {
             match part {
                 .Text { text } => out.push(text)
                 .Group { index } => if groups[index] is .Some(g) { out.push(line[g.lo..g.hi]) }
@@ -412,8 +432,9 @@ pub fn Replacement.apply(r: Replacement, line: str) -> str fails { Stop } {
         copied = whole.hi
         at = if whole.hi > whole.lo { whole.hi } else if whole.hi < line.len() { char_end(line, whole.hi) } else { line.len() + 1 }
     }
+    if !found { return .None }
     out.push(line[copied..line.len()])
-    out
+    .Some(out)
 }
 
 /// The end of the line that starts at `from`, after its `\n`, `\r\n` or `\r`.
@@ -423,23 +444,66 @@ priv fn next_line(text: str, from: u64) -> u64 {
     if text.byte(at) == '\r' && at + 1 < text.len() && text.byte(at + 1) == '\n' { at + 2 } else { at + 1 }
 }
 
+/// `text[from..to]` with the replacement made, or `.None`. `scratches` has one item for each pattern, and `k` is this one.
+priv fn Replacement.apply(r: Replacement, text: str, from: u64, to: u64, mut scratches: Vec<regex.PcreScratch>, k: u64) -> Option<str> fails { Stop } {
+    match r.find {
+        .Literal { text: wanted } => {
+            let .Text { text: with } = r.parts[0] else { return .None }
+            if std.text.find_sub_in(text, from, to, wanted) is .None { return .None }
+            .Some(text[from..to].clone().replace(wanted, with))
+        }
+        .Pattern { engine } => replace_pattern(engine, r.parts, text[from..to], mut scratches[k])?
+    }
+}
+
 /// `text` with every replacement made in each line, or `.None` when no line changes.
 pub fn replace_text(replacements: Vec<Replacement>, text: str) -> Option<str> fails { Stop } {
+    let scratches: Vec<regex.PcreScratch> = []
+    let possible = false
+    for r in replacements {
+        match r.find {
+            .Literal { text: wanted } => { possible = possible || text.contains(wanted) }
+            .Pattern { engine } => {
+                let scratch = engine.scratch()
+                // One search in the whole text is quicker than a search in each line.
+                if !possible {
+                    possible = !r.local || (engine.try_captures_at_scratch(text, 0, mut scratch) catch { regex.MatchLimitExceeded { .. } => .Some([]) }) is .Some(_)
+                }
+                scratches.push(move scratch)
+            }
+        }
+    }
+    if !possible { return .None }
     let out = ""
-    let changed = false
+    let any_change = false
+    let copied: u64 = 0
     let at: u64 = 0
     // An expression can't contain a line break, so literal replacements need no split into lines.
-    let whole = replacements.all { r => r.find is .Literal { .. } }
+    let whole = scratches.is_empty()
     loop () {
         let end = if whole { text.len() } else { next_line(text, at) }
-        let line = text[at..end].clone()
-        for r in replacements { line = r.apply(line)? }
-        if line != text[at..end] { changed = true }
-        out.push(line)
+        let changed: Option<str> = .None
+        let k: u64 = 0
+        for r in replacements {
+            if changed is .Some(line) {
+                if r.apply(line, 0, line.len(), mut scratches, k)? is .Some(next) { changed = .Some(next) }
+            } else { changed = r.apply(text, at, end, mut scratches, k)? }
+            if r.find is .Pattern { .. } { k += 1 }
+        }
+        if changed is .Some(line) {
+            if line != text[at..end] {
+                any_change = true
+                out.push(text[copied..at])
+                out.push(line)
+                copied = end
+            }
+        }
         at = end
         if at >= text.len() { break }
     }
-    if changed { .Some(out) } else { .None }
+    if !any_change { return .None }
+    out.push(text[copied..text.len()])
+    .Some(out)
 }
 
 /// JGit's test: a NUL, or a carriage return that no line feed follows, near the start.
