@@ -75,6 +75,7 @@ CASES = [
     (CLI, "example/.git", "--strip-blobs-bigger-than 512B"),
     (None, "alternate objects", "--delete-files a --no-blob-protection"),
     (None, "attributes with carriage returns", "--convert-to-git-lfs *.bin --no-blob-protection"),
+    (None, "large file with a Latin-1 name", "-b 50B --no-blob-protection"),
     (None, "packed and loose refs", "--delete-files a --no-blob-protection"),
     (None, "cleaned before", "-b 50B --no-blob-protection"),
     (None, "author without email", "--strict-object-checking --delete-files a --no-blob-protection"),
@@ -163,6 +164,10 @@ def make_repo(repo, name):
         subprocess.run(["git", "-C", str(repo), "gc", "-q"], check=True)
         subprocess.run([BINARY, "-b", "50B", "--no-blob-protection", str(repo)], capture_output=True, check=True)
         shutil.rmtree(f"{repo}.bfg-report")
+    if name == "large file with a Latin-1 name":
+        child = add("commit", b"tree " + add("tree", b"100644 caf\xe9\0" + blob).encode() + b"\nauthor A <a> 2 +0000\ncommitter A <a> 2 +0000\n\nm\n")
+        subprocess.run(["git", "-C", str(repo), "update-ref", "refs/heads/main", child], check=True)
+        subprocess.run(["git", "-C", str(repo), "gc", "-q"], check=True)
     if name == "attributes with carriage returns":
         entries = b"100644 .gitattributes\0" + bytes.fromhex(add("blob", b"*.a text\r*.b text\r\n*.c text\n")) + b"100644 a.bin\0" + bytes.fromhex(add("blob", b"\0" * 600))
         child = add("commit", b"tree " + add("tree", entries).encode() + b"\nauthor A <a> 2 +0000\ncommitter A <a> 2 +0000\n\nm\n")

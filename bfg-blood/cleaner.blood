@@ -49,6 +49,12 @@ priv struct FileKey {
     id: git.Oid
 }
 
+/// What an entry becomes, or `.None` if the rules delete it.
+priv struct Cleaned {
+    entry: Option<Entry>
+    to_lfs: bool = false
+}
+
 pub struct Cleaner {
     /// Old id to new id. A new id maps to itself, so that nothing is cleaned twice.
     pub ids: Map<git.Oid, git.Oid>
@@ -56,12 +62,16 @@ pub struct Cleaner {
     texts: Map<FileKey, git.Oid>
     pointers: Map<git.Oid, git.Oid>
     lfs_copies: Map<git.Oid, Option<str>>
+    /// Entries that the rules leave as they are, in every tree.
+    same: EntrySet
+    /// What the other entries become, by raw entry.
+    known: Map<Vec<u8>, Cleaned>
 }
 
 pub fn Cleaner.new(protected_trees: [git.Oid]) -> Cleaner {
     let ids: Map<git.Oid, git.Oid> = Map.new()
     for id in protected_trees { ids.insert(id, id) }
-    Cleaner { ids, changes: std.Set.new(), texts: Map.new(), pointers: Map.new(), lfs_copies: Map.new() }
+    Cleaner { ids, changes: std.Set.new(), texts: Map.new(), pointers: Map.new(), lfs_copies: Map.new(), same: EntrySet.new(), known: Map.new() }
 }
 
 /// The new id of an object that is cleaned already.
@@ -77,7 +87,7 @@ priv fn Cleaner.remember(mut c: Cleaner, old: git.Oid, id: git.Oid) -> git.Oid {
     id
 }
 
-pub fn Cleaner.clean(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+pub fn Cleaner.clean(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid) -> git.Oid needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     if c.ids.get_cloned(id) is .Some(known) { return known }
     match db.header(id)?.kind {
         .Commit => c.clean_commit(mut db, rules, id)?
@@ -114,9 +124,10 @@ priv fn keep_preferred_of_each_name(entries: Vec<Entry>, prefer_folder: bool) ->
     out
 }
 
-priv fn Cleaner.clean_tree(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+priv fn Cleaner.clean_tree(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid) -> git.Oid needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     if c.ids.get_cloned(id) is .Some(known) { return known }
     let raw_tree = db.read(id)?.data
+    if rules.prefer_folder is .None { if c.clean_usual_tree(mut db, rules, id, raw_tree)? is .Some(new_id) { return new_id } }
     let entries = parse_tree(raw_tree) catch { e => fail unreadable(id, e) }
     let changed = false
     if rules.prefer_folder is .Some(prefer_folder) {
@@ -131,13 +142,11 @@ priv fn Cleaner.clean_tree(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid
         if e.is_blob() { blobs.push(move e) } else if e.is_tree() { folders.push(move e) } else { others.push(move e) }
     }
     blobs = keep_last_of_each_name(blobs)
-    let empty = git.Oid.from_hex(EMPTY_TREE) catch { e => fail unreadable(id, e) }
     let out: Vec<Entry> = []
     for e in keep_last_of_each_name(folders) {
-        let deleted = if rules.delete_folders is .Some(m) { m.matches(decode_guess(e.name))? } else { false }
-        let new_id = if deleted { empty } else { c.clean_tree(mut db, rules, e.id)? }
-        if new_id != e.id || new_id == empty { changed = true }
-        if new_id != empty { out.push(Entry { mode: e.mode, name: e.name.clone(), id: new_id }) }
+        let new = c.clean_folder(mut db, rules, e)?
+        if new != Option.Some(e.clone()) { changed = true }
+        if new is .Some(after) { out.push(after.clone()) }
     }
     let new_blobs = c.clean_blobs(mut db, rules, blobs)?
     if new_blobs != blobs {
@@ -148,7 +157,80 @@ priv fn Cleaner.clean_tree(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid
     for e in move new_blobs { out.push(move e) }
     for e in move keep_last_of_each_name(others) { out.push(move e) }
     out.sort_by { a, b => tree_order(a, b) }
-    let raw = format_tree(out)
+    c.store_tree(mut db, rules, id, format_tree(out))?
+}
+
+/// Does the work of `clean_tree` on only the entries that are not in `same`. `.None` if the tree needs all of `clean_tree`.
+priv fn Cleaner.clean_usual_tree(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid, raw: Vec<u8>) -> Option<git.Oid> needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    let .Some(all) = spans(raw) else { return .None }
+    let gone: Vec<Span> = []
+    let added: Vec<Entry> = []
+    let new: Vec<(Entry, Cleaned)> = []
+    let attributes: Vec<Entry> = []
+    let to_lfs = false
+    for s in all {
+        let entry = raw[s.from..s.end]
+        if c.same.contains(entry) { continue }
+        if c.known.get_cloned(entry.to_vec()) is .Some(known) {
+            gone.push(s)
+            if known.entry is .Some(e) {
+                if !std.bytes.eq(e.name, raw[s.name..s.end - 21]) && has_name(raw, all, e) { return .None }
+                added.push(e.clone())
+            }
+            if known.to_lfs { to_lfs = true }
+            continue
+        }
+        for e in parse_tree(entry) catch { e => fail unreadable(id, e) } {
+            // The LFS rule can change this file because of the other files in the folder.
+            if rules.lfs is .Some(_) && e.is_blob() && std.bytes.eq(e.name, ".gitattributes") {
+                attributes.push(e.clone())
+                gone.push(s)
+                continue
+            }
+            let cleaned = if e.is_blob() { c.clean_blob(mut db, rules, e)? } else if e.is_tree() {
+                Cleaned { entry: c.clean_folder(mut db, rules, e)? }
+            } else { Cleaned { entry: .Some(e.clone()) } }
+            if cleaned.to_lfs { to_lfs = true }
+            if cleaned.entry is .Some(after) {
+                if after == e {
+                    let _ = c.same.insert(entry)
+                    continue
+                }
+                // The new name belongs to a different file already.
+                if after.name != e.name && has_name(raw, all, after) { return .None }
+                added.push(after.clone())
+            }
+            gone.push(s)
+            new.push((e.clone(), move cleaned))
+        }
+    }
+    let new_attributes: Vec<Entry> = []
+    for e in attributes {
+        let cleaned = c.clean_blob(mut db, rules, e)?
+        if cleaned.to_lfs { to_lfs = true }
+        if cleaned.entry is .Some(after) { new_attributes.push(after.clone()) }
+    }
+    if to_lfs { if rules.lfs is .Some(lfs) { track_with_lfs(mut db, lfs, mut new_attributes)? } }
+    if new.is_empty() && added.is_empty() && new_attributes == attributes { if gone.len() == attributes.len() { return .Some(c.remember(id, id)) } }
+    for e in new_attributes { added.push(e.clone()) }
+    added.sort_by { a, b => tree_order(a, b) }
+    let .Some(new_raw) = patch_tree(raw, all, gone, format_tree(added)) else { return .None }
+    for (e, cleaned) in new {
+        if e.is_blob() { c.record_changes([e.clone()], if cleaned.entry is .Some(after) { [after.clone()] } else { [] }) }
+        c.known.insert(format_tree([e.clone()]), cleaned.clone())
+    }
+    c.record_changes(attributes, new_attributes)
+    .Some(c.store_tree(mut db, rules, id, new_raw)?)
+}
+
+/// The new entry for a folder, or `.None` if nothing is left of it.
+priv fn Cleaner.clean_folder(mut c: Cleaner, mut db: Db, rules: Rules, e: Entry) -> Option<Entry> needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    if rules.delete_folders is .Some(m) { if m.matches(decode_guess(e.name))? { return .None } }
+    let id = c.clean_tree(mut db, rules, e.id)?
+    if id.to_hex() == EMPTY_TREE { .None } else { .Some(Entry { mode: e.mode, name: e.name.clone(), id }) }
+}
+
+priv fn Cleaner.store_tree(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid, raw: Vec<u8>) -> git.Oid needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     if rules.strict { check_tree(raw) catch { Stop { why } => fail Stop { why: "The new tree for ${id.to_hex()} is not valid: $why" } } }
     c.remember(id, db.insert(.Tree, raw)?)
 }
@@ -162,33 +244,40 @@ priv fn Cleaner.record_changes(mut c: Cleaner, before: Vec<Entry>, after: Vec<En
     }
 }
 
-priv fn Cleaner.clean_blobs(mut c: Cleaner, mut db: Db, rules: Rules, blobs: Vec<Entry>) -> Vec<Entry> needs { std.sys.Fs } fails { Stop } {
+priv fn Cleaner.clean_blobs(mut c: Cleaner, mut db: Db, rules: Rules, blobs: Vec<Entry>) -> Vec<Entry> needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     let out: Vec<Entry> = []
     let to_lfs = false
     for e in blobs {
-        if rules.strip_ids.contains(e.id) { continue }
-        let mode = e.mode
-        let name = e.name.clone()
-        let id = e.id
-        if rules.large_blobs.contains(id) {
-            for b in std.bytes.of_str(".REMOVED.git-id") { name.push(b) }
-            mode = MODE_FILE
-            id = db.insert(.Blob, id.to_hex())?
-        }
-        let shown = decode_guess(name)
-        if rules.delete_files is .Some(m) { if m.matches(shown)? { continue } }
-        if rules.text is .Some(text) { id = c.clean_text(mut db, text, FileKey { name: name.clone(), mode, id }, shown)? }
-        if rules.lfs is .Some(lfs) {
-            if lfs.files.matches(shown)? {
-                let pointer = c.lfs_pointer(mut db, id)?
-                if pointer != id { to_lfs = true }
-                id = pointer
-            }
-        }
-        out.push(Entry { mode, name, id })
+        let cleaned = c.clean_blob(mut db, rules, e)?
+        if cleaned.to_lfs { to_lfs = true }
+        if cleaned.entry is .Some(after) { out.push(after.clone()) }
     }
     if to_lfs { if rules.lfs is .Some(lfs) { track_with_lfs(mut db, lfs, mut out)? } }
     keep_last_of_each_name(out)
+}
+
+priv fn Cleaner.clean_blob(mut c: Cleaner, mut db: Db, rules: Rules, e: Entry) -> Cleaned needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    if rules.strip_ids.contains(e.id) { return Cleaned { entry: .None } }
+    let mode = e.mode
+    let name = e.name.clone()
+    let id = e.id
+    if rules.large_blobs.contains(id) {
+        name = std.bytes.of_str("${decode_guess(name)}.REMOVED.git-id")
+        mode = MODE_FILE
+        id = db.insert(.Blob, id.to_hex())?
+    }
+    let shown = decode_guess(name)
+    if rules.delete_files is .Some(m) { if m.matches(shown)? { return Cleaned { entry: .None } } }
+    if rules.text is .Some(text) { id = c.clean_text(mut db, text, FileKey { name: name.clone(), mode, id }, shown)? }
+    let to_lfs = false
+    if rules.lfs is .Some(lfs) {
+        if lfs.files.matches(shown)? {
+            let pointer = c.lfs_pointer(mut db, id)?
+            to_lfs = pointer != id
+            id = pointer
+        }
+    }
+    Cleaned { entry: .Some(Entry { mode, name, id }), to_lfs }
 }
 
 priv fn TextRules.includes(t: TextRules, name: str) -> bool fails { Stop } {
@@ -233,7 +322,7 @@ priv struct Found {
     error: Option<Stop> = .None
 }
 
-priv struct Cleaned {
+priv struct CleanedTexts {
     objects: Vec<Option<Packed>> = []
     error: Option<Stop> = .None
 }
@@ -242,10 +331,16 @@ priv struct Cleaned {
 priv fn look_in(objects: Objects, rules: Rules, folders: [git.Oid]) -> Found needs { std.sys.Fs } {
     let out = Found {}
     let reader = Reader.new()
+    let seen = EntrySet.new()
     try {
         for id in folders {
             let raw = objects.read(mut reader, id)?.data
-            for e in parse_tree(raw) catch { e => fail unreadable(id, e) } {
+            let entries = raw.clone()
+            if spans(raw) is .Some(all) {
+                entries = []
+                for s in all { if seen.insert(raw[s.from..s.end]) { entries.push_bytes(raw[s.from..s.end]) } }
+            }
+            for e in parse_tree(entries) catch { e => fail unreadable(id, e) } {
                 if !e.is_tree() && (!e.is_blob() || rules.strip_ids.contains(e.id) || rules.large_blobs.contains(e.id)) { continue }
                 if (if e.is_tree() { rules.delete_folders } else { rules.delete_files }) is .Some(m) { if m.matches(decode_guess(e.name))? { continue } }
                 if e.is_tree() { out.folders.push(e.id) } else { out.files.push(FileKey { name: e.name.clone(), mode: e.mode, id: e.id }) }
@@ -307,8 +402,8 @@ priv fn Cleaner.copy_all_to_lfs(mut c: Cleaner, db: Db, lfs: Lfs, files: Vec<(u6
     }
 }
 
-priv fn clean_files(objects: Objects, text: TextRules, files: [(u64, FileKey)]) -> Cleaned needs { std.sys.Fs } {
-    let out = Cleaned {}
+priv fn clean_files(objects: Objects, text: TextRules, files: [(u64, FileKey)]) -> CleanedTexts needs { std.sys.Fs } {
+    let out = CleanedTexts {}
     let reader = Reader.new()
     for file in files {
         out.objects.push(text.clean(objects, mut reader, file.1.id, decode_guess(file.1.name)) catch { Stop { why } => {
@@ -342,7 +437,7 @@ priv fn LfsCopy.make(objects: Objects, git_dir: str, id: git.Oid) -> LfsCopy nee
 }
 
 /// Copies a blob to the Git LFS store and returns the id of the pointer that replaces it.
-priv fn Cleaner.lfs_pointer(mut c: Cleaner, mut db: Db, id: git.Oid) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+priv fn Cleaner.lfs_pointer(mut c: Cleaner, mut db: Db, id: git.Oid) -> git.Oid needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     if c.pointers.get_cloned(id) is .Some(known) { return known }
     let text: Option<str> = .None
     if c.lfs_copies.get_cloned(id) is .Some(known) { text = known } else {
@@ -356,7 +451,7 @@ priv fn Cleaner.lfs_pointer(mut c: Cleaner, mut db: Db, id: git.Oid) -> git.Oid 
     pointer
 }
 
-priv fn track_with_lfs(mut db: Db, lfs: Lfs, mut blobs: Vec<Entry>) needs { std.sys.Fs } fails { Stop } {
+priv fn track_with_lfs(mut db: Db, lfs: Lfs, mut blobs: Vec<Entry>) needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     let name = std.bytes.of_str(".gitattributes")
     let rule = "${lfs.glob} filter=lfs diff=lfs merge=lfs -text"
     for i in 0..blobs.len() {
@@ -373,7 +468,7 @@ priv fn track_with_lfs(mut db: Db, lfs: Lfs, mut blobs: Vec<Entry>) needs { std.
 }
 
 /// `message` with each id of a changed object replaced by the new id.
-priv fn Cleaner.clean_message(mut c: Cleaner, mut db: Db, rules: Rules, message: str) -> str needs { std.sys.Fs } fails { Stop } {
+priv fn Cleaner.clean_message(mut c: Cleaner, mut db: Db, rules: Rules, message: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     let out = ""
     let copied: u64 = 0
     for (from, to) in id_words(message) {
@@ -391,7 +486,7 @@ priv fn Cleaner.clean_message(mut c: Cleaner, mut db: Db, rules: Rules, message:
 }
 
 /// Cleans the ancestors of `id` first, with a list instead of recursion, because a history can be long.
-priv fn Cleaner.clean_commit(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+priv fn Cleaner.clean_commit(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid) -> git.Oid needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     let waiting: Vec<git.Oid> = [id]
     while !waiting.is_empty() {
         let next = waiting[waiting.len() - 1]
@@ -414,7 +509,7 @@ priv fn Cleaner.clean_commit(mut c: Cleaner, mut db: Db, rules: Rules, id: git.O
 
 priv fn Cleaner.finish_commit(
     mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid, raw: Vec<u8>, parents: Vec<git.Oid>,
-) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+) -> git.Oid needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     let tree = db.tree_of(id, raw)?
     let new_tree = c.clean_tree(mut db, rules, tree)?
     let changed = new_tree != tree
@@ -434,7 +529,7 @@ priv fn Cleaner.finish_commit(
     c.remember(id, db.insert(.Commit, new_raw)?)
 }
 
-priv fn Cleaner.clean_tag(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+priv fn Cleaner.clean_tag(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid) -> git.Oid needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     let raw = db.read(id)?.data
     let target = header_id(raw, "object") catch { e => fail unreadable(id, e) }
     let new_target = c.clean(mut db, rules, target)?

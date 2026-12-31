@@ -86,7 +86,7 @@ priv fn changed_lines(before: [u8], after: [u8]) -> str {
     std.text.join(ranges, ";")
 }
 
-pub fn say_protection(mut db: Db, rules: Rules, protected: Vec<Protected>, dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+pub fn say_protection(mut db: Db, rules: Rules, protected: Vec<Protected>, dir: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
     say(title("Protected commits"))?
     if protected.is_empty() {
         return say("You're not protecting any commits, which means the BFG will modify the contents of even *current* commits.\n\nThis isn't recommended - ideally, if your current commits are dirty, you should fix up your working copy and commit that, check that your build still works, and only then run the BFG to clean up your history.")?

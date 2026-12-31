@@ -1,0 +1,147 @@
+/// Fast work on raw trees. Most entries of a tree were also in the previous version of that tree.
+namespace bfg
+
+/// The position of an entry in a raw tree: `from`, the mode, a space, `name`, a zero byte, 20 bytes of id, `end`.
+@derive(Copy)
+pub struct Span {
+    pub from: u64
+    pub name: u64
+    pub end: u64
+}
+
+/// The entry that starts at `from`, or `.None` if Git does not write it like this.
+priv fn span_at(raw: [u8], from: u64) -> Option<Span> {
+    let name = from + (if raw[from] == '4' { 6 } else { 7 })
+    if name >= raw.len() { return .None }
+    let mode = raw[from..name]
+    let usual = ["100644 ", "40000 ", "100755 ", "120000 ", "160000 "].any { known => std.bytes.eq(mode, known) }
+    if !usual { return .None }
+    let end = std.bytes.find_byte(raw, name, raw.len(), 0) + 21
+    if end > raw.len() { return .None }
+    .Some(Span { from, name, end })
+}
+
+/// `tree_order` for raw entries.
+priv fn span_order(raw_a: [u8], a: Span, raw_b: [u8], b: Span) -> Ordering {
+    let x = raw_a[a.name..a.end - 21]
+    let y = raw_b[b.name..b.end - 21]
+    let n = std.num.min(x.len(), y.len())
+    let start = std.bytes.cmp(x[0..n], y[0..n])
+    if !(start is .Equal) { return start }
+    let cx: u8 = if x.len() > n { x[n] } else if raw_a[a.from] == '4' { '/' } else { 0 }
+    let cy: u8 = if y.len() > n { y[n] } else if raw_b[b.from] == '4' { '/' } else { 0 }
+    cx.cmp(cy)
+}
+
+/// All entries, or `.None` for a tree that Git would not write: it has other modes, a wrong order or a name twice.
+pub fn spans(raw: [u8]) -> Option<Vec<Span>> {
+    let out: Vec<Span> = Vec.with_capacity(raw.len() / 32)
+    let at: u64 = 0
+    while at < raw.len() {
+        let span = span_at(raw, at)?
+        if out.len() > 0 { if !(span_order(raw, out[out.len() - 1], raw, span) is .Less) { return .None } }
+        out.push(span)
+        at = span.end
+    }
+    .Some(out)
+}
+
+/// A set of raw entries. Each slot has an entry's position in `data` plus one, and the high bits of its hash.
+pub struct EntrySet {
+    slots: Vec<u64>
+    data: std.bytes.Bytes
+    count: u64 = 0
+}
+
+const PLACE: u64 = 0xFF_FFFF_FFFF
+
+pub fn EntrySet.new() -> EntrySet { EntrySet { slots: Vec.filled(1024, 0), data: std.bytes.Bytes.new() } }
+
+/// The slot that has `entry`, or the free slot where it belongs.
+priv fn EntrySet.slot(s: EntrySet, entry: [u8], hash: u64) -> u64 {
+    let i = hash & (s.slots.len() - 1)
+    while s.slots[i] != 0 {
+        if (s.slots[i] ^ hash) <= PLACE {
+            let at = (s.slots[i] & PLACE) - 1
+            // An entry can't be the start of a different entry, so its length needs no check.
+            if at + entry.len() <= s.data.len() && std.bytes.eq(s.data.view_of()[at..at + entry.len()], entry) { return i }
+        }
+        i = (i + 1) & (s.slots.len() - 1)
+    }
+    i
+}
+
+pub fn EntrySet.contains(s: EntrySet, entry: [u8]) -> bool { s.slots[s.slot(entry, std.hash.xxh64(entry, 0))] != 0 }
+
+/// Returns whether the entry is new.
+pub fn EntrySet.insert(mut s: EntrySet, entry: [u8]) -> bool {
+    let hash = std.hash.xxh64(entry, 0)
+    let i = s.slot(entry, hash)
+    if s.slots[i] != 0 { return false }
+    s.slots[i] = (hash & ~PLACE) | (s.data.len() + 1)
+    s.data.push_bytes(entry)
+    s.count += 1
+    if s.count * 2 > s.slots.len() { s.grow() }
+    true
+}
+
+priv fn EntrySet.grow(mut s: EntrySet) {
+    let size = s.slots.len() * 4
+    s.slots = Vec.filled(size, 0)
+    let at: u64 = 0
+    while at < s.data.len() {
+        let end = std.bytes.find_byte(s.data.view_of(), at, s.data.len(), 0) + 21
+        let hash = std.hash.xxh64(s.data.view_of()[at..end], 0)
+        let i = hash & (size - 1)
+        while s.slots[i] != 0 { i = (i + 1) & (size - 1) }
+        s.slots[i] = (hash & ~PLACE) | (at + 1)
+        at = end
+    }
+}
+
+/// The index of the first entry that does not come before the entry `n` of `other`.
+priv fn place_of(raw: [u8], all: [Span], other: [u8], n: Span) -> u64 {
+    let lo: u64 = 0
+    let hi = all.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if span_order(raw, all[mid], other, n) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Whether the tree has an entry with the name and the type of `e`.
+pub fn has_name(raw: [u8], all: [Span], e: Entry) -> bool {
+    let entry = format_tree([e.clone()])
+    let .Some(n) = span_at(entry, 0) else { return false }
+    let i = place_of(raw, all, entry, n)
+    i < all.len() && span_order(raw, all[i], entry, n) is .Equal
+}
+
+/// `raw` without the entries in `gone`, which are in order, and with the entries of the raw tree `added`.
+/// `.None` if a new entry has the name of an entry that stays.
+pub fn patch_tree(raw: [u8], all: [Span], gone: [Span], added: [u8]) -> Option<Vec<u8>> {
+    let new = spans(added)?
+    let out = std.bytes.Bytes.with_capacity(raw.len() + added.len())
+    let at: u64 = 0
+    let g: u64 = 0
+    for n in new {
+        let lo = place_of(raw, all, added, n)
+        let place = if lo < all.len() { all[lo].from } else { raw.len() }
+        while g < gone.len() && gone[g].from < place {
+            out.push_bytes(raw[at..gone[g].from])
+            at = gone[g].end
+            g += 1
+        }
+        if lo < all.len() && span_order(raw, all[lo], added, n) is .Equal && (g == gone.len() || gone[g].from != place) { return .None }
+        out.push_bytes(raw[at..place])
+        at = place
+        out.push_bytes(added[n.from..n.end])
+    }
+    for rest in gone[g..gone.len()] {
+        out.push_bytes(raw[at..rest.from])
+        at = rest.end
+    }
+    out.push_bytes(raw[at..raw.len()])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
