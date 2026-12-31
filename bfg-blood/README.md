@@ -18,6 +18,13 @@ python3 parity.py
 
 `parity.py` runs this program and the original BFG 1.15.0 on the sample repositories of [upstream](https://github.com/rtyley/bfg-repo-cleaner). It needs Git, curl and Java 11 or newer, and the first run downloads the jar and the repositories. It compares the refs, the history, the reports and the printed output. It also gives both programs input that they must refuse, and makes sure that each one gives the reason and changes no ref. The case with 10,001 commits can take two minutes, because the jar is slow on it.
 
+## Release
+
+1. Change the version in `package.blood` and `main.blood`.
+2. Push a tag with the same version, for example `v1.15.1`.
+
+CI then runs all checks, attests the three programs and publishes them as a GitHub release.
+
 ## Differences from the Scala version
 
 - The exit code is 1 after an error. The Scala version often exits with 0.
