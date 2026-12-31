@@ -198,7 +198,7 @@ def observe(program, source, name, options, folder):
 
 
 def observe_original(source, name, options):
-    # On Windows, writing an object sometimes fails in the original, because its threads write at the same time.
+    # On Windows, the original sometimes stops because it can't write an object (AccessDeniedException).
     for _ in range(5):
         with tempfile.TemporaryDirectory() as folder:
             seen, run = observe(JAVA, source, name, options, Path(folder))
