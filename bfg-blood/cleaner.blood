@@ -55,12 +55,13 @@ pub struct Cleaner {
     pub changes: std.Set<FileChange>
     texts: Map<FileKey, git.Oid>
     pointers: Map<git.Oid, git.Oid>
+    lfs_copies: Map<git.Oid, Option<str>>
 }
 
 pub fn Cleaner.new(protected_trees: [git.Oid]) -> Cleaner {
     let ids: Map<git.Oid, git.Oid> = Map.new()
     for id in protected_trees { ids.insert(id, id) }
-    Cleaner { ids, changes: std.Set.new(), texts: Map.new(), pointers: Map.new() }
+    Cleaner { ids, changes: std.Set.new(), texts: Map.new(), pointers: Map.new(), lfs_copies: Map.new() }
 }
 
 /// The new id of an object that is cleaned already.
@@ -229,6 +230,7 @@ priv fn Cleaner.remember_text(mut c: Cleaner, mut db: Db, move key: FileKey, mov
 priv struct Found {
     folders: Vec<git.Oid> = []
     files: Vec<FileKey> = []
+    error: Option<Stop> = .None
 }
 
 priv struct Cleaned {
@@ -236,24 +238,26 @@ priv struct Cleaned {
     error: Option<Stop> = .None
 }
 
-/// The files and the folders in `folders` that the rules do not delete. Unreadable folders are left for `clean_tree`.
+/// The files and the folders in `folders` that the rules do not delete.
 priv fn look_in(objects: Objects, rules: Rules, folders: [git.Oid]) -> Found needs { std.sys.Fs } {
     let out = Found {}
     let reader = Reader.new()
-    for id in folders {
-        let raw = objects.read(mut reader, id) catch { Stop { .. } => continue }
-        for e in parse_tree(raw.data) catch { _ => continue } {
-            if e.is_tree() { out.folders.push(e.id) } else if e.is_blob() && !rules.strip_ids.contains(e.id) && !rules.large_blobs.contains(e.id) {
-                out.files.push(FileKey { name: e.name.clone(), mode: e.mode, id: e.id })
+    try {
+        for id in folders {
+            let raw = objects.read(mut reader, id)?.data
+            for e in parse_tree(raw) catch { e => fail unreadable(id, e) } {
+                if !e.is_tree() && (!e.is_blob() || rules.strip_ids.contains(e.id) || rules.large_blobs.contains(e.id)) { continue }
+                if (if e.is_tree() { rules.delete_folders } else { rules.delete_files }) is .Some(m) { if m.matches(decode_guess(e.name))? { continue } }
+                if e.is_tree() { out.folders.push(e.id) } else { out.files.push(FileKey { name: e.name.clone(), mode: e.mode, id: e.id }) }
             }
         }
-    }
+    } catch { Stop { why } => { out.error = .Some(Stop { why }) } }
     out
 }
 
-/// Cleans the text files in `trees` on all cores, so that `clean_tree` finds the results.
-pub fn Cleaner.clean_all_texts(mut c: Cleaner, mut db: Db, rules: Rules, move trees: Vec<git.Oid>) needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
-    let .Some(text) = rules.text else { return }
+/// Cleans the files in `trees` on all cores, so that `clean_tree` finds the results.
+pub fn Cleaner.clean_all_files(mut c: Cleaner, mut db: Db, rules: Rules, move trees: Vec<git.Oid>) needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    if rules.text is .None && rules.lfs is .None { return }
     let seen: std.Set<git.Oid> = std.Set.new()
     let files: std.Set<FileKey> = std.Set.new()
     let level = move trees
@@ -264,6 +268,7 @@ pub fn Cleaner.clean_all_texts(mut c: Cleaner, mut db: Db, rules: Rules, move tr
         level = []
         let found = std.tasks.par_map_dynamic(parts(next.len(), 256), 1) { part => look_in(db.objects, rules, next.view_of()[part.0..part.1]) }
         for f in move found {
+            if f.error is .Some(error) { fail Stop { why: error.why.clone() } }
             for id in f.folders { level.push(id) }
             for key in move f.files { let _ = files.insert(move key) }
         }
@@ -272,10 +277,15 @@ pub fn Cleaner.clean_all_texts(mut c: Cleaner, mut db: Db, rules: Rules, move tr
     let order: Vec<(u64, FileKey)> = []
     for key in files.items_view() { order.push((if db.objects.packs.locate(key.id) is .Some(place) { place.at } else { 0 }, key.clone())) }
     order.sort_by { a, b => a.0.cmp(b.0) }
-    for (from, to) in parts(order.len(), 8192) {
-        let batch = order.view_of()[from..to]
+    if rules.text is .Some(text) { c.clean_all_texts(mut db, text, order)? }
+    if rules.lfs is .Some(lfs) { c.copy_all_to_lfs(db, lfs, order)? }
+}
+
+priv fn Cleaner.clean_all_texts(mut c: Cleaner, mut db: Db, text: TextRules, files: Vec<(u64, FileKey)>) needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    for (from, to) in parts(files.len(), 8192) {
+        let batch = files.view_of()[from..to]
         let pieces = parts(batch.len(), 128)
-        let done = std.tasks.par_map_dynamic(pieces, 1) { piece => clean_files(db.objects, rules, text, batch[piece.0..piece.1]) }
+        let done = std.tasks.par_map_dynamic(pieces, 1) { piece => clean_files(db.objects, text, batch[piece.0..piece.1]) }
         for i in 0..done.len() {
             if done[i].error is .Some(error) { fail Stop { why: error.why.clone() } }
             for k in 0..done[i].objects.len() { let _ = c.remember_text(mut db, batch[pieces[i].0 + k].1.clone(), done[i].objects[k].clone())? }
@@ -283,37 +293,64 @@ pub fn Cleaner.clean_all_texts(mut c: Cleaner, mut db: Db, rules: Rules, move tr
     }
 }
 
-priv fn clean_files(objects: Objects, rules: Rules, text: TextRules, files: [(u64, FileKey)]) -> Cleaned needs { std.sys.Fs } {
+priv fn Cleaner.copy_all_to_lfs(mut c: Cleaner, db: Db, lfs: Lfs, files: Vec<(u64, FileKey)>) needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    let seen: std.Set<git.Oid> = std.Set.new()
+    let ids: Vec<git.Oid> = []
+    for (_, key) in files {
+        let id = c.texts.get_cloned(key) ?? key.id
+        if lfs.files.matches(decode_guess(key.name))? { if seen.insert(id) { ids.push(id) } }
+    }
+    let done = std.tasks.par_map_dynamic(ids, 1) { id => LfsCopy.make(db.objects, db.repo.git_dir, id) }
+    for i in 0..ids.len() {
+        if done[i].error is .Some(error) { fail Stop { why: error.why.clone() } }
+        c.lfs_copies.insert(ids[i], done[i].pointer.clone())
+    }
+}
+
+priv fn clean_files(objects: Objects, text: TextRules, files: [(u64, FileKey)]) -> Cleaned needs { std.sys.Fs } {
     let out = Cleaned {}
     let reader = Reader.new()
     for file in files {
-        let name = decode_guess(file.1.name)
-        try {
-            let deleted = if rules.delete_files is .Some(m) { m.matches(name)? } else { false }
-            out.objects.push(if deleted { .None } else { text.clean(objects, mut reader, file.1.id, name)? })
-        } catch { Stop { why } => {
+        out.objects.push(text.clean(objects, mut reader, file.1.id, decode_guess(file.1.name)) catch { Stop { why } => {
             out.error = .Some(Stop { why })
             return out
-        } }
+        } })
     }
     out
+}
+
+/// The text of the pointer to a blob in the Git LFS store, or `.None` for a blob that is too small to move there.
+priv struct LfsCopy {
+    pointer: Option<str> = .None
+    error: Option<Stop> = .None
+}
+
+priv fn LfsCopy.make(objects: Objects, git_dir: str, id: git.Oid) -> LfsCopy needs { std.sys.Fs } {
+    try {
+        if objects.header(id)?.size <= 512 { return LfsCopy {} }
+        let reader = Reader.new()
+        let raw = objects.read(mut reader, id)?.data
+        let hash = std.enc.hex_str(std.crypto.sha256(raw))
+        let dir = std.path.join(git_dir, "lfs/objects/${hash[0..2]}/${hash[2..4]}")
+        std.sys.Fs.make_dir_all(dir)?
+        if !std.sys.Fs.exists("$dir/$hash")? { std.sys.Fs.write_atomic("$dir/$hash", raw)? }
+        LfsCopy { pointer: .Some("version https://git-lfs.github.com/spec/v1\noid sha256:$hash\nsize ${raw.len()}\n") }
+    } catch {
+        std.sys.IoError { path, kind } => LfsCopy { error: .Some(io_stop("write", path, kind)) }
+        Stop { why } => LfsCopy { error: .Some(Stop { why }) }
+    }
 }
 
 /// Copies a blob to the Git LFS store and returns the id of the pointer that replaces it.
 priv fn Cleaner.lfs_pointer(mut c: Cleaner, mut db: Db, id: git.Oid) -> git.Oid needs { std.sys.Fs } fails { Stop } {
     if c.pointers.get_cloned(id) is .Some(known) { return known }
-    let pointer = id
-    if db.header(id)?.size > 512 {
-        let raw = db.read(id)?.data
-        let hash = std.enc.hex_str(std.crypto.sha256(raw))
-        let dir = std.path.join(db.repo.git_dir, "lfs/objects/${hash[0..2]}/${hash[2..4]}")
-        let size = raw.len()
-        try {
-            std.sys.Fs.make_dir_all(dir)?
-            if !std.sys.Fs.exists("$dir/$hash")? { std.sys.Fs.write_atomic("$dir/$hash", raw)? }
-        } catch { std.sys.IoError { path, kind } => fail io_stop("write", path, kind) }
-        pointer = db.insert(.Blob, "version https://git-lfs.github.com/spec/v1\noid sha256:$hash\nsize $size\n")?
+    let text: Option<str> = .None
+    if c.lfs_copies.get_cloned(id) is .Some(known) { text = known } else {
+        let copy = LfsCopy.make(db.objects, db.repo.git_dir, id)
+        if copy.error is .Some(error) { fail Stop { why: error.why.clone() } }
+        text = copy.pointer.clone()
     }
+    let pointer = if text is .Some(t) { db.insert(.Blob, t)? } else { id }
     c.pointers.insert(id, pointer)
     c.pointers.insert(pointer, pointer)
     pointer
@@ -324,7 +361,7 @@ priv fn track_with_lfs(mut db: Db, lfs: Lfs, mut blobs: Vec<Entry>) needs { std.
     let rule = "${lfs.glob} filter=lfs diff=lfs merge=lfs -text"
     for i in 0..blobs.len() {
         if blobs[i].name != name { continue }
-        let lines = std.text.from_utf8_lossy(db.read(blobs[i].id)?.data).lines()
+        let lines = split_lines(std.text.from_utf8_lossy(db.read(blobs[i].id)?.data))
         if !lines.contains(rule) {
             lines.push(rule)
             blobs[i].id = db.insert(.Blob, std.text.join(lines, "\n"))?

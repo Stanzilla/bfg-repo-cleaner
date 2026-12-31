@@ -74,6 +74,8 @@ CASES = [
     (None, "folder named .git", "--delete-files a --no-blob-protection"),
     (CLI, "example/.git", "--strip-blobs-bigger-than 512B"),
     (None, "alternate objects", "--delete-files a --no-blob-protection"),
+    (None, "attributes with carriage returns", "--convert-to-git-lfs *.bin --no-blob-protection"),
+    (None, "packed and loose refs", "--delete-files a --no-blob-protection"),
     (None, "cleaned before", "-b 50B --no-blob-protection"),
     (None, "author without email", "--strict-object-checking --delete-files a --no-blob-protection"),
 ]
@@ -161,6 +163,18 @@ def make_repo(repo, name):
         subprocess.run(["git", "-C", str(repo), "gc", "-q"], check=True)
         subprocess.run([BINARY, "-b", "50B", "--no-blob-protection", str(repo)], capture_output=True, check=True)
         shutil.rmtree(f"{repo}.bfg-report")
+    if name == "attributes with carriage returns":
+        entries = b"100644 .gitattributes\0" + bytes.fromhex(add("blob", b"*.a text\r*.b text\r\n*.c text\n")) + b"100644 a.bin\0" + bytes.fromhex(add("blob", b"\0" * 600))
+        child = add("commit", b"tree " + add("tree", entries).encode() + b"\nauthor A <a> 2 +0000\ncommitter A <a> 2 +0000\n\nm\n")
+        subprocess.run(["git", "-C", str(repo), "update-ref", "refs/heads/main", child], check=True)
+    if name == "packed and loose refs":
+        tag = add("tag", b"object " + commit.encode() + b"\ntype commit\ntag v1\ntagger A <a> 1 +0000\n\nm\n")
+        for ref, target in (("refs/tags/v1", tag), ("refs/heads/a/b", commit), ("refs/keep/blob", blob.hex())):
+            subprocess.run(["git", "-C", str(repo), "update-ref", ref, target], check=True)
+        subprocess.run(["git", "-C", str(repo), "pack-refs", "--all"], check=True)
+        child = add("commit", b"tree " + tree.encode() + b"\nparent " + commit.encode() + b"\nauthor A <a> 2 +0000\ncommitter A <a> 2 +0000\n\nm\n")
+        for ref in ("refs/heads/main", "refs/heads/new"):
+            subprocess.run(["git", "-C", str(repo), "update-ref", ref, child], check=True)
     if name == "alternate objects":
         (repo / "objects").rename(repo.parent / "shared")
         (repo / "objects/info").mkdir(parents=True)
@@ -194,7 +208,7 @@ def observe(program, source, name, options, folder):
     repo = prepare(source, name, folder)
     run = run_on(program, options, repo)
     seen = {
-        "refs": output_of(["git", "-C", str(repo), "show-ref", "--head"]),
+        "refs": output_of(["git", "-C", str(repo), "show-ref", "--head", "--dereference"]),
         "history": output_of(["git", "-C", str(repo), "log", "--all", "--format=raw", "--stat"]),
         "output": normal(run.stdout, folder),
     }
