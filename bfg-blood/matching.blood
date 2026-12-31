@@ -190,7 +190,8 @@ priv fn translate_regex(source: str) -> Translated fails { Stop } {
                     at = next + 1
                     continue
                 }
-                if source[next..source.len()].starts_with("<") && !source[next..source.len()].starts_with("<=") && !source[next..source.len()].starts_with("<!") {
+                let rest = source[next..source.len()]
+                if rest.starts_with("<") && !rest.starts_with("<=") && !rest.starts_with("<!") {
                     groups += 1
                     let close = source.find_from(">", next) catch { NotFound { .. } => fail refuse(source, "a group name has no closing bracket") }
                     names.insert(source[next + 1..close].clone(), groups)
