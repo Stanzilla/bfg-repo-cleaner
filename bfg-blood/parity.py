@@ -123,7 +123,7 @@ def normal(text, folder):
         text = text.replace("\\", "/")
     text = re.sub(r"\d{4}-\d\d-\d\d/\d\d-\d\d-\d\d", "TIME", text)
     text = re.sub(r"completed in [\d,]+ ms", "completed", text)
-    text = re.sub(r"^bfg 1\..*", "bfg VERSION", text, flags=re.M)
+    text = re.sub(r"^bfg \d.*", "bfg VERSION", text, flags=re.M)
     # The original adds blobs of equal size only once to this total.
     text = re.sub(r"\(unpacked\)=\d+", "(unpacked)=TOTAL", text)
     # The original prints the members of a set in no fixed order.

@@ -1,7 +1,7 @@
 /// The command line of The BFG Repo-Cleaner.
 namespace bfg
 
-const VERSION: str = "1.15.1"
+const VERSION: str = "2.0.0"
 
 /// The options as the user gave them, with their values checked.
 pub struct Options {
