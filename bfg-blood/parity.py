@@ -12,9 +12,9 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-CLI = ROOT / "bfg/src/test/resources/sample-repos"
-LIBRARY = ROOT / "bfg-library/src/test/resources/sample-repos"
+ROOT = Path(__file__).resolve().parent
+CLI = ROOT / "sample-repos/cli"
+LIBRARY = ROOT / "sample-repos/library"
 
 FILES = {
     "ids": "db59d8e3ef05f9a4ff33612967cdfba61540bf85\n86f9f252ed7fe3cf2446a0d3d330a60031f5704b\n",
@@ -197,7 +197,7 @@ def refuse(case):
 
 if __name__ == "__main__":
     JAVA = ["java", "-Dfile.encoding=UTF-8", "-jar", str(Path(sys.argv[1]).resolve())]
-    BINARY = str(Path(sys.argv[2] if len(sys.argv) > 2 else ROOT / "bfg-blood/bfg").resolve())
+    BINARY = str(Path(sys.argv[2] if len(sys.argv) > 2 else ROOT / "bfg").resolve())
     with ThreadPoolExecutor(4) as pool, ThreadPoolExecutor(4) as PAIRS:
         results = [*pool.map(compare, CASES), *pool.map(refuse, REFUSALS)]
     for title, changed, problems in results:
