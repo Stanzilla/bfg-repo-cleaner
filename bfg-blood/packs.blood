@@ -17,6 +17,8 @@ priv linear struct Pack {
     index: std.ReadMap
     data: std.ReadMap
     count: u64
+    /// Whether `git gc` put objects here that no ref can reach.
+    unused: bool
 }
 
 pub linear struct Packs { all: Vec<Pack> }
@@ -85,11 +87,13 @@ pub fn Packs.add_dir(mut p: Packs, dir: str) needs { std.sys.Fs } fails { git.Er
         let data = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$stem.pack"))?
         errdefer { let _ = try std.ReadMap.close(move data) }
         let count = count_of(index.view_of(), data.view_of())?
-        p.all.push_linear(Pack { index: move index, data: move data, count })
+        p.all.push_linear(Pack { index: move index, data: move data, count, unused: std.sys.Fs.exists("$stem.mtimes")? })
     }
 }
 
 pub fn Packs.len(p: Packs) -> u64 { p.all.len_linear() }
+
+pub fn Packs.is_unused(p: Packs, pack: u64) -> bool { p.all.view_linear()[pack].unused }
 
 priv fn Pack.offset(p: Pack, i: u64) -> u64 {
     let index = p.index.view_of()
@@ -124,13 +128,19 @@ pub fn Packs.locate(p: Packs, id: git.Oid) -> Option<Place> {
 /// Adds the ids that start with the hex digits `prefix`, of which there are 2 or more.
 pub fn Packs.with_prefix(p: Packs, prefix: str, mut out: std.Set<git.Oid>) {
     let .Some(first) = first_byte(prefix) else { return }
+    let wanted = std.text.ascii_lower_str(prefix)
     for pack in p.all.view_linear() {
         let index = pack.index.view_of()
-        let (lo, hi) = bucket(index, first)
-        for i in lo..hi {
-            if git.Oid.try_from_bytes(.Sha1, index[1032 + i * 20..1052 + i * 20]) is .Some(id) {
-                if id.matches_prefix(prefix) { let _ = out.insert(id) }
-            }
+        let (lo, end) = bucket(index, first)
+        let hi = end
+        while lo < hi {
+            let middle = lo + (hi - lo) / 2
+            if std.enc.hex_str(index[1032 + middle * 20..1052 + middle * 20])[0..wanted.len()] < wanted { lo = middle + 1 } else { hi = middle }
+        }
+        for i in lo..end {
+            let .Some(id) = git.Oid.try_from_bytes(.Sha1, index[1032 + i * 20..1052 + i * 20]) else { break }
+            if !id.matches_prefix(prefix) { break }
+            let _ = out.insert(id)
         }
     }
 }
@@ -141,6 +151,7 @@ pub fn first_byte(prefix: str) -> Option<u8> {
     .Some((high << 4) | low)
 }
 
+@derive(Copy)
 priv struct Head {
     kind: u8
     size: u64

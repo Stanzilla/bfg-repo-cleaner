@@ -9,6 +9,8 @@ pub linear struct Objects {
     dirs: Vec<str>
     /// The objects that have their own file, and the number of their folder.
     loose: Map<git.Oid, u64>
+    /// The same objects by the first byte of their id.
+    loose_by_byte: Vec<Vec<git.Oid>>
 }
 
 pub linear struct Db {
@@ -53,12 +55,15 @@ pub fn open_db(git_dir: str) -> Db needs { std.sys.Fs } fails { Stop } {
             }
         }
         let loose: Map<git.Oid, u64> = Map.new()
+        let loose_by_byte: Vec<Vec<git.Oid>> = []
+        for _ in 0..256 { loose_by_byte.push([]) }
         for i in 0..dirs.len() { find_loose_objects(dirs[i], i, mut loose)? }
+        for id in loose.keys_view() { loose_by_byte[id.byte(0).to_u64()].push(id) }
         let packs = Packs.new()
         errdefer Packs.close(move packs)
         for dir in dirs { packs.add_dir(std.path.join(dir, "pack"))? }
         let new_pack = NewPack.new(std.path.join(dirs[0], "pack"))
-        Db { repo, objects: Objects { packs: move packs, new_pack, dirs, loose }, reader: Reader.new(), store }
+        Db { repo, objects: Objects { packs: move packs, new_pack, dirs, loose, loose_by_byte }, reader: Reader.new(), store }
     } catch {
         std.sys.IoError { path, kind } => fail io_stop("open", path, kind)
         Stop { why } => fail Stop { why }
@@ -196,7 +201,9 @@ pub fn Db.unique(db: Db, prefix: str) -> Option<git.Oid> {
     let found: std.Set<git.Oid> = std.Set.new()
     db.objects.packs.with_prefix(prefix, mut found)
     db.objects.new_pack.with_prefix(prefix, mut found)
-    for id in db.objects.loose.keys_view() { if id.matches_prefix(prefix) { let _ = found.insert(id) } }
+    if first_byte(prefix) is .Some(first) {
+        for id in db.objects.loose_by_byte[first.to_u64()] { if id.matches_prefix(prefix) { let _ = found.insert(id) } }
+    }
     if found.len() != 1 { return .None }
     for id in found.items_view() { return .Some(id) }
     .None
@@ -228,9 +235,9 @@ pub fn Db.refs(mut db: Db) -> Vec<RefTip> needs { std.sys.Fs } fails { Stop } {
     out
 }
 
-/// Points `name` to `id`. A lock file, as Git uses, keeps other processes away from the ref.
-pub fn Db.update_ref(mut db: Db, name: str, old: git.Oid, id: git.Oid) needs { std.sys.Fs } fails { Stop } {
-    let path = std.path.join(if name == "HEAD" { db.repo.git_dir } else { db.repo.common_dir }, name)
+/// Points a ref of this worktree to `id`. A lock file, as Git uses, keeps other processes away from the ref.
+priv fn Db.update_ref(mut db: Db, name: str, old: git.Oid, id: git.Oid) needs { std.sys.Fs } fails { Stop } {
+    let path = std.path.join(db.repo.git_dir, name)
     let lock = "$path.lock"
     try {
         std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
@@ -245,11 +252,95 @@ pub fn Db.update_ref(mut db: Db, name: str, old: git.Oid, id: git.Oid) needs { s
     }
 }
 
-/// The blobs in the packfiles, largest first.
-pub fn Db.biggest_blobs(db: Db) -> Vec<SizedId> needs { std.tasks.Tasks } fails { Stop } {
+/// Points each ref to its new id. All refs but those of a single worktree go to one new `packed-refs` file, because a file
+/// for each ref takes too long.
+pub fn Db.update_refs(mut db: Db, updates: Vec<(RefTip, git.Oid)>) needs { std.sys.Fs } fails { Stop } {
+    let new_ids: Map<str, git.Oid> = Map.new()
+    for (r, id) in updates { if git.refs.is_worktree_ref(r.name) { db.update_ref(r.name, r.id, id)? } else { new_ids.insert(r.name.clone(), id) } }
+    if new_ids.is_empty() { return }
+    let dir = db.repo.common_dir.clone()
+    let packed = std.path.join(dir, "packed-refs")
+    let locks: Vec<str> = []
+    defer { for lock in locks.clone() { let _ = try std.sys.Fs.remove(lock) } }
+    try {
+        let made = ""
+        for name in new_ids.keys_view() {
+            let lock = std.path.join(dir, "$name.lock")
+            let parent = std.path.parent(lock) ?? "/"
+            if parent != made { std.sys.Fs.make_dir_all(parent)? }
+            made = parent
+            std.sys.Fs.close(std.sys.Fs.open(lock, .CreateNew)?)?
+            locks.push(lock)
+        }
+        std.sys.Fs.close(std.sys.Fs.open("$packed.lock", .CreateNew)?)?
+        errdefer { let _ = try std.sys.Fs.remove("$packed.lock") }
+        let raw = if std.sys.Fs.exists(packed)? { std.sys.Fs.read(packed)? } else { [] }
+        std.sys.Fs.write("$packed.lock", db.packed_refs(raw, updates, new_ids)?)?
+        std.sys.Fs.rename("$packed.lock", packed)?
+        for name in new_ids.keys_view() {
+            let loose = std.path.join(dir, name)
+            if std.sys.Fs.exists(loose)? { std.sys.Fs.remove(loose)? }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail io_stop("update the ref file", path, kind)
+        Stop { why } => fail Stop { why }
+    }
+}
+
+/// The new content of the `packed-refs` file that contains `raw` now.
+priv fn Db.packed_refs(mut db: Db, raw: Vec<u8>, updates: Vec<(RefTip, git.Oid)>, new_ids: Map<str, git.Oid>) -> Vec<u8> needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    try {
+        let current: Map<str, git.refs.RefTarget> = Map.new()
+        for r in git.refs.list_refs(db.repo, "")? { current.insert(r.name.clone(), r.target.clone()) }
+        for (r, _) in updates {
+            if !new_ids.contains(r.name) { continue }
+            let same = if current.get_cloned(r.name) is .Some(.Direct { oid }) { oid == r.id } else { false }
+            if !same { fail Stop { why: "The ref ${r.name} changed while The BFG was running. Run The BFG again." } }
+        }
+        let lines: Vec<(str, str)> = []
+        for r in git.refs.parse_packed_refs(.Sha1, raw)? {
+            if new_ids.contains(r.name) { continue }
+            if r.target is .Direct { oid } { lines.push((r.name.clone(), packed_ref(r.name, oid, r.peeled))) }
+        }
+        for (name, id) in new_ids.entries() {
+            let (content, _) = db.peel(id)?
+            lines.push((name.clone(), packed_ref(name, id, if content == id { .None } else { .Some(content) })))
+        }
+        lines.sort_by { a, b => a.0.cmp(b.0) }
+        // The header says what Git can expect of the lines that were there before.
+        let header = "# pack-refs with: peeled fully-peeled sorted "
+        if !raw.is_empty() { header = if raw[0] == '#' { std.text.from_utf8_lossy(raw).lines()[0].clone() } else { "" } }
+        let out = if header.is_empty() { "" } else { "$header\n" }
+        for line in lines { out.push(line.1) }
+        std.bytes.of_str(out)
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        Stop { why } => fail Stop { why }
+        e => fail Stop { why: "Can't read the refs of ${db.repo.git_dir}: ${std.text.show(e)}" }
+    }
+}
+
+priv fn packed_ref(name: str, id: git.Oid, peeled: Option<git.Oid>) -> str {
+    let line = "${id.to_hex()} $name\n"
+    if peeled is .Some(content) { line.push("^${content.to_hex()}\n") }
+    line
+}
+
+/// The ids of the objects that are in no packfile.
+pub fn Db.unpacked(db: Db) -> std.Set<git.Oid> {
+    let out: std.Set<git.Oid> = std.Set.new()
+    for id in db.objects.loose.keys_view() { if db.objects.packs.locate(id) is .None { let _ = out.insert(id) } }
+    out
+}
+
+/// The blobs in the packfiles, largest first. `git gc` also packs the unused objects of `unpacked`, but the original does not.
+pub fn Db.biggest_blobs(db: Db, unpacked: std.Set<git.Oid>) -> Vec<SizedId> needs { std.tasks.Tasks } fails { Stop } {
     let found: Vec<SizedId> = []
     for pack in 0..db.objects.packs.len() {
-        db.objects.packs.blobs(pack, mut found) catch { e => fail Stop { why: "Can't read the packfiles: ${std.text.show(e)}" } }
+        let blobs: Vec<SizedId> = []
+        db.objects.packs.blobs(pack, mut blobs) catch { e => fail Stop { why: "Can't read the packfiles: ${std.text.show(e)}" } }
+        if db.objects.packs.is_unused(pack) { blobs.retain { b => !unpacked.contains(b.id) } }
+        for b in blobs { found.push(b) }
     }
     found.sort_by { a, b => a.size.cmp(b.size).then(a.id.cmp(b.id)) }
     found.reverse()

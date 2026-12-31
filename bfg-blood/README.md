@@ -46,5 +46,5 @@ CI then runs all checks, attests the three programs and publishes them as a GitH
 - Negative sizes and counts give an error, and so does a value for an option that takes none, such as `--private=no`. The Scala version accepts them.
 - An expression that needs too many steps on a line stops the run before any ref changes.
 - The line numbers of protected dirt can differ in long changed ranges, because the diff algorithm is different.
-- A repository that The BFG processed before is pruned with `git gc`, so that case needs Git on the `PATH`. Git can then put unused blobs in a packfile, and `--strip-biggest-blobs` counts them.
+- A repository that The BFG processed before is pruned with `git gc`, so that case needs Git on the `PATH`.
 - Repositories with SHA-256 ids are refused with a clear message.

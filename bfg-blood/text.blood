@@ -75,3 +75,6 @@ pub fn format_table(header: Vec<str>, rows: Vec<Vec<str>>) -> str {
     for line in abbreviate(lines, 18) { out.push("\t$line\n") }
     out
 }
+
+/// The lines of `text`. As in Java, a carriage return alone ends a line too.
+pub fn split_lines(text: str) -> Vec<str> { text.replace("\r\n", "\n").replace("\r", "\n").lines() }

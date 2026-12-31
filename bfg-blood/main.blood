@@ -94,14 +94,14 @@ priv fn read_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
         std.sys.IoError { path: failed, kind } => fail io_stop("read", failed, kind)
         std.Malformed { at } => fail Stop { why: "'$path' is not UTF-8 text: the byte at position $at is not valid" }
     }
-    text.lines()
+    split_lines(text)
 }
 
-priv fn find_large_blobs(mut db: Db, o: Options) -> std.Set<git.Oid> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+priv fn find_large_blobs(db: Db, o: Options, unpacked: std.Set<git.Oid>) -> std.Set<git.Oid> needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
     let ids: std.Set<git.Oid> = std.Set.new()
     if o.bigger_than is .None && o.biggest is .None { return ids }
     let timer = std.time.Timer.start()
-    let blobs = db.biggest_blobs()?
+    let blobs = db.biggest_blobs(unpacked)?
     say("Scanning packfile for large blobs completed in ${grouped(timer.elapsed_ms())} ms.")?
     let total: u64 = 0
     let sizes: Vec<u64> = []
@@ -123,7 +123,7 @@ priv fn find_large_blobs(mut db: Db, o: Options) -> std.Set<git.Oid> needs { std
     ids
 }
 
-priv fn make_rules(mut db: Db, o: Options) -> Rules needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+priv fn make_rules(db: Db, o: Options, unpacked: std.Set<git.Oid>) -> Rules needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
     let strip_ids: std.Set<git.Oid> = std.Set.new()
     if o.ids_file is .Some(file) {
         for line in read_lines(file)? {
@@ -140,7 +140,7 @@ priv fn make_rules(mut db: Db, o: Options) -> Rules needs { std.sys.Fs, std.sys.
     }
     let lfs: Option<Lfs> = .None
     if o.lfs is .Some(glob) { lfs = .Some(Lfs { glob: glob.clone(), files: name_matcher("glob:$glob")? }) }
-    let large_blobs = find_large_blobs(mut db, o)?
+    let large_blobs = find_large_blobs(db, o, unpacked)?
     let private_data = o.private_data || o.delete_files is .Some(_) || o.delete_folders is .Some(_) || text is .Some(_)
     Rules {
         strip_ids, large_blobs, private_data, text, lfs,
@@ -206,14 +206,14 @@ priv fn clean_history(mut db: Db, rules: Rules, refs: Vec<RefTip>, protected: Ve
     let trees: Vec<git.Oid> = []
     for p in protected { if p.is_tree { trees.push(p.content) } }
     let cleaner = Cleaner.new(trees)
-    if rules.text is .Some(_) {
-        let roots: Vec<git.Oid> = []
-        for id in commits {
-            let raw = db.read(id)?.data
-            roots.push(db.tree_of(id, raw)?)
-        }
-        cleaner.clean_all_texts(mut db, rules, move roots)?
+    let roots: Vec<git.Oid> = []
+    for id in commits {
+        let raw = db.read(id)?.data
+        roots.push(db.tree_of(id, raw)?)
     }
+    cleaner.clean_all_files(mut db, rules, roots.clone())?
+    // Trees come first, as in the original. A message can name an old commit, and the result of cleaning that one is final.
+    for id in roots { let _ = cleaner.clean(mut db, rules, id)? }
     for id in commits { let _ = cleaner.clean(mut db, rules, id)? }
     say("Cleaning commits completed in ${grouped(timer.elapsed_ms())} ms.")?
 
@@ -231,20 +231,20 @@ priv fn clean_history(mut db: Db, rules: Rules, refs: Vec<RefTip>, protected: Ve
     say(title("Updating ${plural(updates.len(), "Ref")}"))?
     say(format_table(["Ref", "Before", "After"], rows))?
     let ref_timer = std.time.Timer.start()
-    for (r, id) in updates { db.update_ref(r.name, r.id, id)? }
+    db.update_refs(updates)?
     say("...Ref update completed in ${grouped(ref_timer.elapsed_ms())} ms.")?
     say_results(mut db, cleaner, commits, dir)?
 }
 
-/// Cleans the repository. If it needs a prune first, this only returns `true`. Windows can't delete packs that are open.
-priv fn clean_repository(git_dir: str, o: Options, pruned: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+/// Cleans the repository. If it needs a prune first, this only returns the objects that are not packed yet. Windows can't delete packs that are open.
+priv fn clean_repository(git_dir: str, o: Options, pruned: Option<std.Set<git.Oid>>) -> Option<std.Set<git.Oid>> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
     let db = open_db(git_dir)?
     defer Db.close(move db)
     let refs = db.refs()?
     if refs.is_empty() { fail Stop { why: "Can't find any refs in repo at $git_dir" } }
-    if !pruned { if was_processed_before(mut db, refs)? { return true } }
+    if pruned is .None { if was_processed_before(mut db, refs)? { return .Some(db.unpacked()) } }
     let revisions = o.protect
-    let rules = make_rules(mut db, o)?
+    let rules = make_rules(db, o, pruned ?? std.Set.new())?
     let no_work = rules.strip_ids.is_empty() && rules.large_blobs.is_empty() && rules.delete_files is .None && rules.delete_folders is .None
         && rules.text is .None && rules.lfs is .None && rules.prefer_folder is .None
     if no_work {
@@ -260,7 +260,7 @@ priv fn clean_repository(git_dir: str, o: Options, pruned: bool) -> bool needs {
     }
     say("Found ${fixed.len()} objects to protect")?
     clean_history(mut db, rules, refs, protected)?
-    false
+    .None
 }
 
 priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process } fails { Stop } {
@@ -273,7 +273,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, st
         fail Stop { why: "Aborting : $path is not a valid Git repository." }
     }
     say("\nUsing repo : $git_dir\n")?
-    if !clean_repository(git_dir, o, false)? { return }
+    let .Some(unpacked) = clean_repository(git_dir, o, .None)? else { return }
     say("\nThis repo has been processed by The BFG before! Will prune repo before proceeding - to avoid unnecessary cleaning work on unused objects...")?
     let gc = std.sys.command("git")
     for a in ["-C", git_dir.clone(), "gc", "--quiet"] { std.sys.arg(mut gc, a) }
@@ -282,7 +282,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, st
         std.sys.Nonzero { output } => fail Stop { why: "git gc failed: ${output.stderr}" }
     }
     say("Completed prune of old objects - will now proceed with the main job!\n")?
-    let _ = clean_repository(git_dir, o, true)?
+    let _ = clean_repository(git_dir, o, .Some(unpacked))?
 }
 
 pub fn main() -> u8 {
