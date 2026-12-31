@@ -21,7 +21,7 @@ python3 parity.py
 ## Release
 
 1. Change the version in `package.blood` and `main.blood`.
-2. Push a tag with the same version, for example `v1.15.1`.
+2. Push a tag with the same version, for example `v2.0.0`.
 
 CI then runs all checks, attests the three programs and publishes them as a GitHub release.
 

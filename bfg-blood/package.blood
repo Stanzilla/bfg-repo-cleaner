@@ -1,7 +1,7 @@
 /// `bfg`: The BFG Repo-Cleaner. Removes large or private data from the history of a Git repository.
 Package {
     name: "bfg"
-    version: "1.15.1"
+    version: "2.0.0"
     toolchain: "0.0.28"
     entry: "bfg.main"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
