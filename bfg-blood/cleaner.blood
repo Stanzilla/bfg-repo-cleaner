@@ -1,0 +1,378 @@
+/// The history rewrite: cleans trees, commits and tags, and remembers the new id of each object.
+namespace bfg
+
+pub struct Lfs {
+    pub glob: str
+    pub files: Matcher
+}
+
+@derive(Copy)
+pub enum FilterKind { Include, Exclude }
+
+pub struct ContentFilter {
+    pub kind: FilterKind
+    pub files: Matcher
+}
+
+pub struct TextRules {
+    pub replacements: Vec<Replacement>
+    pub filters: Vec<ContentFilter>
+    pub size_threshold: u64
+}
+
+/// What the user asked for.
+pub struct Rules {
+    pub strip_ids: std.Set<git.Oid>
+    pub large_blobs: std.Set<git.Oid>
+    pub delete_files: Option<Matcher>
+    pub delete_folders: Option<Matcher>
+    pub text: Option<TextRules>
+    pub lfs: Option<Lfs>
+    /// Repairs trees that have a name more than once. The value is whether a folder wins over a file.
+    pub prefer_folder: Option<bool>
+    /// Whether to leave the old ids out of the new commit messages.
+    pub private_data: bool
+    pub strict: bool
+}
+
+@derive(Eq, Hash)
+pub struct FileChange {
+    pub name: str
+    pub before: git.Oid
+    pub after: Option<git.Oid>
+}
+
+@derive(Eq, Hash)
+priv struct FileKey {
+    name: Vec<u8>
+    mode: u32
+    id: git.Oid
+}
+
+pub struct Cleaner {
+    /// Old id to new id. A new id maps to itself, so that nothing is cleaned twice.
+    pub ids: Map<git.Oid, git.Oid>
+    pub changes: std.Set<FileChange>
+    texts: Map<FileKey, git.Oid>
+    pointers: Map<git.Oid, git.Oid>
+}
+
+pub fn Cleaner.new(protected_trees: [git.Oid]) -> Cleaner {
+    let ids: Map<git.Oid, git.Oid> = Map.new()
+    for id in protected_trees { ids.insert(id, id) }
+    Cleaner { ids, changes: std.Set.new(), texts: Map.new(), pointers: Map.new() }
+}
+
+/// The new id of an object that is cleaned already.
+pub fn Cleaner.cleaned(c: Cleaner, id: git.Oid) -> git.Oid { c.ids.get_cloned(id) ?? id }
+
+pub fn Cleaner.is_dirty(c: Cleaner, id: git.Oid) -> bool { c.cleaned(id) != id }
+
+priv fn Cleaner.remember(mut c: Cleaner, old: git.Oid, id: git.Oid) -> git.Oid {
+    c.ids.insert(old, id)
+    c.ids.insert(id, id)
+    id
+}
+
+pub fn Cleaner.clean(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+    if c.ids.get_cloned(id) is .Some(known) { return known }
+    match db.header(id)?.kind {
+        .Commit => c.clean_commit(mut db, rules, id)?
+        .Tree => c.clean_tree(mut db, rules, id)?
+        .Tag => c.clean_tag(mut db, rules, id)?
+        .Blob => id
+    }
+}
+
+priv fn keep_last_of_each_name(entries: Vec<Entry>) -> Vec<Entry> {
+    let place: Map<Vec<u8>, u64> = Map.new()
+    let out: Vec<Entry> = []
+    for e in entries {
+        let copy = Entry { mode: e.mode, name: e.name.clone(), id: e.id }
+        if place.get_cloned(e.name) is .Some(i) { out[i] = move copy } else {
+            place.insert(e.name.clone(), out.len())
+            out.push(move copy)
+        }
+    }
+    out
+}
+
+priv fn keep_preferred_of_each_name(entries: Vec<Entry>, prefer_folder: bool) -> Vec<Entry> {
+    let place: Map<Vec<u8>, u64> = Map.new()
+    let out: Vec<Entry> = []
+    let preferred = if prefer_folder { MODE_TREE } else { MODE_FILE }
+    for e in entries {
+        let copy = Entry { mode: e.mode, name: e.name.clone(), id: e.id }
+        if place.get_cloned(e.name) is .Some(i) {
+            if e.mode == preferred && out[i].mode != preferred { out[i] = move copy }
+        } else {
+            place.insert(e.name.clone(), out.len())
+            out.push(move copy)
+        }
+    }
+    out
+}
+
+priv fn Cleaner.clean_tree(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+    if c.ids.get_cloned(id) is .Some(known) { return known }
+    let raw_tree = db.read(id)?.data
+    let entries = parse_tree(raw_tree) catch { e => fail unreadable(id, e) }
+    let changed = false
+    if rules.prefer_folder is .Some(prefer_folder) {
+        let single = keep_preferred_of_each_name(entries, prefer_folder)
+        changed = single.len() != entries.len()
+        entries = move single
+    }
+    let blobs: Vec<Entry> = []
+    let folders: Vec<Entry> = []
+    let others: Vec<Entry> = []
+    for e in move entries {
+        if e.is_blob() { blobs.push(move e) } else if e.is_tree() { folders.push(move e) } else { others.push(move e) }
+    }
+    blobs = keep_last_of_each_name(blobs)
+    let empty = git.Oid.from_hex(EMPTY_TREE) catch { e => fail unreadable(id, e) }
+    let out: Vec<Entry> = []
+    for e in keep_last_of_each_name(folders) {
+        let deleted = if rules.delete_folders is .Some(m) { m.matches(decode_guess(e.name))? } else { false }
+        let new_id = if deleted { empty } else { c.clean_tree(mut db, rules, e.id)? }
+        if new_id != e.id || new_id == empty { changed = true }
+        if new_id != empty { out.push(Entry { mode: e.mode, name: e.name.clone(), id: new_id }) }
+    }
+    let new_blobs = c.clean_blobs(mut db, rules, blobs)?
+    if new_blobs != blobs {
+        changed = true
+        c.record_changes(blobs, new_blobs)
+    }
+    if !changed { return c.remember(id, id) }
+    for e in move new_blobs { out.push(move e) }
+    for e in keep_last_of_each_name(others) { out.push(Entry { mode: e.mode, name: e.name.clone(), id: e.id }) }
+    out.sort_by { a, b => tree_order(a, b) }
+    let raw = format_tree(out)
+    if rules.strict { check_tree(raw) catch { Stop { why } => fail Stop { why: "The new tree for ${id.to_hex()} is not valid: $why" } } }
+    c.remember(id, db.insert(.Tree, raw)?)
+}
+
+priv fn Cleaner.record_changes(mut c: Cleaner, before: Vec<Entry>, after: Vec<Entry>) {
+    let new_ids: Map<Vec<u8>, git.Oid> = Map.new()
+    for e in after { new_ids.insert(e.name.clone(), e.id) }
+    for e in before {
+        let new_id = new_ids.get_cloned(e.name)
+        if new_id != Option.Some(e.id) { let _ = c.changes.insert(FileChange { name: decode_guess(e.name), before: e.id, after: new_id }) }
+    }
+}
+
+priv fn Cleaner.clean_blobs(mut c: Cleaner, mut db: Db, rules: Rules, blobs: Vec<Entry>) -> Vec<Entry> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<Entry> = []
+    let to_lfs = false
+    for e in blobs {
+        if rules.strip_ids.contains(e.id) { continue }
+        let mode = e.mode
+        let name = e.name.clone()
+        let id = e.id
+        if rules.large_blobs.contains(id) {
+            for b in std.bytes.of_str(".REMOVED.git-id") { name.push(b) }
+            mode = MODE_FILE
+            id = db.insert(.Blob, id.to_hex())?
+        }
+        let shown = decode_guess(name)
+        if rules.delete_files is .Some(m) { if m.matches(shown)? { continue } }
+        if rules.text is .Some(text) { id = c.clean_text(mut db, text, FileKey { name: name.clone(), mode, id }, shown)? }
+        if rules.lfs is .Some(lfs) {
+            if lfs.files.matches(shown)? {
+                let pointer = c.lfs_pointer(mut db, id)?
+                if pointer != id { to_lfs = true }
+                id = pointer
+            }
+        }
+        out.push(Entry { mode, name, id })
+    }
+    if to_lfs { if rules.lfs is .Some(lfs) { track_with_lfs(mut db, lfs, mut out)? } }
+    keep_last_of_each_name(out)
+}
+
+priv fn TextRules.includes(t: TextRules, name: str) -> bool fails { Stop } {
+    if t.filters.is_empty() { return true }
+    let included = t.filters[0].kind is .Exclude
+    for f in t.filters { if f.files.matches(name)? { included = f.kind is .Include } }
+    included
+}
+
+priv fn Cleaner.clean_text(mut c: Cleaner, mut db: Db, rules: TextRules, move key: FileKey, name: str) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+    if c.texts.get_cloned(key) is .Some(known) { return known }
+    let id = key.id
+    if rules.includes(name)? && db.header(id)?.size < rules.size_threshold {
+        let raw = db.read(id)?.data
+        if text_codec(raw) is .Some(codec) {
+            let text = if codec is .Utf8 { std.text.from_utf8_lossy(raw) } else { latin1_to_str(raw) }
+            if replace_text(rules.replacements, text)? is .Some(clean) { id = db.insert(.Blob, codec.encode(clean))? }
+        }
+    }
+    c.texts.insert(FileKey { name: key.name.clone(), mode: key.mode, id }, id)
+    c.texts.insert(move key, id)
+    id
+}
+
+/// Copies a blob to the Git LFS store and returns the id of the pointer that replaces it.
+priv fn Cleaner.lfs_pointer(mut c: Cleaner, mut db: Db, id: git.Oid) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+    if c.pointers.get_cloned(id) is .Some(known) { return known }
+    let pointer = id
+    if db.header(id)?.size > 512 {
+        let raw = db.read(id)?.data
+        let hash = std.enc.hex_str(std.crypto.sha256(raw))
+        let dir = std.path.join(db.repo.git_dir, "lfs/objects/${hash[0..2]}/${hash[2..4]}")
+        let size = raw.len()
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            if !std.sys.Fs.exists("$dir/$hash")? { std.sys.Fs.write_atomic("$dir/$hash", raw)? }
+        } catch { std.sys.IoError { path, kind } => fail io_stop("write", path, kind) }
+        pointer = db.insert(.Blob, "version https://git-lfs.github.com/spec/v1\noid sha256:$hash\nsize $size\n")?
+    }
+    c.pointers.insert(id, pointer)
+    c.pointers.insert(pointer, pointer)
+    pointer
+}
+
+priv fn track_with_lfs(mut db: Db, lfs: Lfs, mut blobs: Vec<Entry>) needs { std.sys.Fs } fails { Stop } {
+    let name = std.bytes.of_str(".gitattributes")
+    let rule = "${lfs.glob} filter=lfs diff=lfs merge=lfs -text"
+    for i in 0..blobs.len() {
+        if blobs[i].name != name { continue }
+        let lines = std.text.from_utf8_lossy(db.read(blobs[i].id)?.data).lines()
+        if !lines.contains(rule) {
+            lines.push(rule)
+            blobs[i].id = db.insert(.Blob, std.text.join(lines, "\n"))?
+        }
+        blobs[i].mode = MODE_FILE
+        return
+    }
+    blobs.push(Entry { mode: MODE_FILE, name, id: db.insert(.Blob, rule)? })
+}
+
+/// `message` with each id of a changed object replaced by the new id.
+priv fn Cleaner.clean_message(mut c: Cleaner, mut db: Db, rules: Rules, message: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let out = ""
+    let copied: u64 = 0
+    for (from, to) in id_words(message) {
+        let word = message[from..to]
+        let .Some(old) = db.unique(word)? else { continue }
+        let new_id = c.clean(mut db, rules, old)?
+        if new_id == old { continue }
+        out.push(message[copied..from])
+        out.push(db.abbreviate(new_id, to - from)?)
+        if !rules.private_data { out.push(" [formerly $word]") }
+        copied = to
+    }
+    out.push(message[copied..message.len()])
+    out
+}
+
+/// Cleans the ancestors of `id` first, with a list instead of recursion, because a history can be long.
+priv fn Cleaner.clean_commit(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+    let waiting: Vec<git.Oid> = [id]
+    while !waiting.is_empty() {
+        let next = waiting[waiting.len() - 1]
+        let ready = true
+        if !c.ids.contains(next) {
+            let raw = db.read(next)?.data
+            let parents = db.parents(next, raw)?
+            for p in parents {
+                if !c.ids.contains(p) {
+                    waiting.push(p)
+                    ready = false
+                }
+            }
+            if ready { let _ = c.finish_commit(mut db, rules, next, raw, parents)? }
+        }
+        if ready { let _ = waiting.pop() ?? next }
+    }
+    c.cleaned(id)
+}
+
+priv fn Cleaner.finish_commit(
+    mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid, raw: Vec<u8>, parents: Vec<git.Oid>,
+) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+    let tree = db.tree_of(id, raw)?
+    let new_tree = c.clean_tree(mut db, rules, tree)?
+    let changed = new_tree != tree
+    let new_parents: Vec<git.Oid> = []
+    for p in parents {
+        if c.is_dirty(p) { changed = true }
+        new_parents.push(c.cleaned(p))
+    }
+    let codec = codec_of(raw)
+    let message = codec.decode(raw[message_start(raw)..raw.len()])
+    let new_message = c.clean_message(mut db, rules, message)?
+    if new_message != message { changed = true }
+    if !changed { return c.remember(id, id) }
+    if !rules.private_data { new_message = add_former_id(new_message, id) }
+    let new_raw = rewrite_commit(raw, new_tree, new_parents, new_message, codec) catch { e => fail unreadable(id, e) }
+    if rules.strict { check_commit(new_raw) catch { Stop { why } => fail Stop { why: "The new commit for ${id.to_hex()} is not valid: $why" } } }
+    c.remember(id, db.insert(.Commit, new_raw)?)
+}
+
+priv fn Cleaner.clean_tag(mut c: Cleaner, mut db: Db, rules: Rules, id: git.Oid) -> git.Oid needs { std.sys.Fs } fails { Stop } {
+    let raw = db.read(id)?.data
+    let target = header_id(raw, "object") catch { e => fail unreadable(id, e) }
+    let new_target = c.clean(mut db, rules, target)?
+    if new_target == target { return c.remember(id, id) }
+    let message = c.clean_message(mut db, rules, tag_message(raw))?
+    let new_raw = rewrite_tag(raw, new_target, message) catch { e => fail unreadable(id, e) }
+    if rules.strict { check_tag(new_raw) catch { Stop { why } => fail Stop { why: "The new tag for ${id.to_hex()} is not valid: $why" } } }
+    c.remember(id, db.insert(.Tag, new_raw)?)
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Turn {
+    age: i64
+    place: u64
+}
+
+priv struct Node {
+    id: git.Oid
+    parents: Vec<git.Oid>
+    children: u64 = 0
+    delayed: bool = false
+}
+
+/// The commits that `tips` can reach. Each parent comes before its children, and older commits come first.
+pub fn commits_oldest_first(mut db: Db, tips: Vec<git.Oid>) -> Vec<git.Oid> needs { std.sys.Fs } fails { Stop } {
+    let nodes: Vec<Node> = []
+    let places: Map<git.Oid, u64> = Map.new()
+    let queue: std.BTreeMap<Turn, u64> = std.BTreeMap.new()
+    let by_date: std.VecDeque<u64> = std.VecDeque.new()
+    let next = tips.view_of().to_vec()
+    loop () {
+        for id in next {
+            if places.contains(id) { continue }
+            let raw = db.read(id)?.data
+            let place = nodes.len()
+            places.insert(id, place)
+            queue.insert(Turn { age: -commit_time(raw), place }, place)
+            nodes.push(Node { id, parents: db.parents(id, raw)? })
+        }
+        let .Some((_, i)) = queue.pop_first() else { break }
+        by_date.push_back(i)
+        next = nodes[i].parents.view_of().to_vec()
+    }
+    for i in 0..nodes.len() {
+        for p in nodes[i].parents.view_of().to_vec() { nodes[places.get_cloned(p) ?? i].children += 1 }
+    }
+    let out: Vec<git.Oid> = []
+    while by_date.pop_front() is .Some(i) {
+        if nodes[i].children > 0 {
+            nodes[i].delayed = true
+            continue
+        }
+        for p in nodes[i].parents.view_of().to_vec() {
+            let k = places.get_cloned(p) ?? i
+            nodes[k].children -= 1
+            if nodes[k].children == 0 && nodes[k].delayed {
+                nodes[k].delayed = false
+                by_date.push_front(k)
+            }
+        }
+        out.push(nodes[i].id)
+    }
+    out.reverse()
+    out
+}

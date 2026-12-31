@@ -1,0 +1,77 @@
+/// Text for the terminal and the reports, and the byte sizes that options accept.
+namespace bfg
+
+const UNITS: str = "BKMGTP"
+
+pub fn parse_size(text: str) -> u64 fails { Stop } {
+    let last = if text.is_empty() { 0 } else { std.text.ascii_upper(text.byte(text.len() - 1)) }
+    let shift = std.bytes.find_byte(UNITS, 0, UNITS.len(), last) * 10
+    if shift >= UNITS.len() * 10 { fail Stop { why: "Size unit is missing (ie B, K, M, G, T, P)" } }
+    let count = std.num.parse_u64(text[0..text.len() - 1]) catch { _ => fail Stop { why: "'$text' is not a size" } }
+    if count > std.u64.MAX >> shift { fail Stop { why: "'$text' is too large" } }
+    count << shift
+}
+
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B " }
+    let exp: u64 = 0
+    let scaled = bytes.to_f64()
+    while scaled >= 1024.0 {
+        scaled = scaled / 1024.0
+        exp += 1
+    }
+    "${std.text.fmt_f64_fixed(scaled, 1)} ${UNITS[exp..exp + 1]}B"
+}
+
+/// The position after the character that starts at `at`.
+pub fn char_end(text: str, at: u64) -> u64 { at + std.text.decode_char(text, at).len }
+
+priv fn char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// `items`, or the first `max - 1` of them and `...` when there are more than `max`.
+pub fn abbreviate(items: Vec<str>, max: u64) -> Vec<str> {
+    if items.len() <= max { return items.slice(0, items.len()) }
+    let out = items.slice(0, max - 1)
+    out.push("...")
+    out
+}
+
+pub fn plural(count: u64, noun: str) -> str { "$count $noun${if count == 1 { "" } else { "s" }}" }
+
+pub fn title(text: str) -> str { "\n$text\n${"-".repeat(text.len())}\n" }
+
+pub fn grouped(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = n % 1000
+    "${grouped(n / 1000)},${if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }}$rest"
+}
+
+priv fn pad_row(cells: Vec<str>, sizes: Vec<u64>, separator: str) -> str {
+    let out = ""
+    for i in 0..cells.len() {
+        if i > 0 { out.push(separator) }
+        out.push(cells[i])
+        out.push(" ".repeat(sizes[i] - char_count(cells[i])))
+    }
+    out
+}
+
+pub fn format_table(header: Vec<str>, rows: Vec<Vec<str>>) -> str {
+    let sizes: Vec<u64> = []
+    for i in 0..header.len() {
+        let size = char_count(header[i])
+        for row in rows { size = std.num.max(size, char_count(row[i])) }
+        sizes.push(size)
+    }
+    let head = pad_row(header, sizes, "   ")
+    let rule = "-".repeat(char_count(head))
+    let lines: Vec<str> = [move head, move rule]
+    for row in rows { lines.push(pad_row(row, sizes, " | ")) }
+    let out = ""
+    for line in abbreviate(lines, 18) { out.push("\t$line\n") }
+    out
+}

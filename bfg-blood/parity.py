@@ -1,0 +1,209 @@
+"""Compares this port with a released BFG jar on the sample repositories, and on input that both must refuse.
+
+Usage: python3 parity.py BFG_JAR [BFG_BINARY]
+"""
+
+import difflib
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CLI = ROOT / "bfg/src/test/resources/sample-repos"
+LIBRARY = ROOT / "bfg-library/src/test/resources/sample-repos"
+
+FILES = {
+    "ids": "db59d8e3ef05f9a4ff33612967cdfba61540bf85\n86f9f252ed7fe3cf2446a0d3d330a60031f5704b\n",
+    "literal": "sausage\nkey===>id=\n1231==>\n",
+    "regex": "regex:(\\w+)\\s+(\\w+)==>$2 $1\nregex:(?i)the==>T\\$HE\nglob:*x*\nregex:e$==>E\n",
+    "encodings": "facile\nregex:\\d+==>#\nregex:.$==>END\n",
+    "bad_ids": "nope\n",
+    "bad_regex": "regex:(a\n",
+    "bad_group": "regex:(\\w)==>$2\n",
+    "not_utf8": "a\udcffb\n",
+}
+
+CASES = [
+    (CLI, "exampleWithInitialCleanHistory", "--strip-blobs-bigger-than 1K"),
+    (CLI, "example", "--strip-blobs-bigger-than 512B"),
+    (CLI, "example", "--strip-biggest-blobs 1 --private"),
+    (CLI, "example", "-D *ero* -p master,early-release"),
+    (CLI, "example", "--no-blob-protection -rt {regex}"),
+    (CLI, "example", "--strip-blobs-with-ids {ids}"),
+    (CLI, "folder-example", "--delete-files {{credentials,passwords}}.txt"),
+    (CLI, "folder-example", "--delete-folders secret-files --no-blob-protection"),
+    (CLI, "folder-example", "--replace-text {literal} --no-blob-protection -fi *.txt -fe cred*"),
+    (CLI, "folder-example", "--replace-text {regex}"),
+    (CLI, "moreThanOneBigBlobWithTheSameSize", "--strip-blobs-bigger-than 512B"),
+    (CLI, "repoWithBigBlobs", "--convert-to-git-lfs *.png --no-blob-protection"),
+    (CLI, "repoWithBigBlobs", "--convert-to-git-lfs *.png -B 1"),
+    (CLI, "badRepoContainingDotGitFolder", "--delete-folders .git --no-blob-protection"),
+    (CLI, "annotatedTagExample", "--strip-blobs-bigger-than 10B --protect-blobs-from chapter1"),
+    (CLI, "annotatedTagExample", "--strip-blobs-bigger-than 10B --no-blob-protection"),
+    (CLI, "branchNameWithASlash", "--delete-files bar --protect-blobs-from feature/slashes-are-ugly"),
+    (CLI, "usedToHaveASubmodule", "--delete-folders shared"),
+    (CLI, "unwantedSubmodule", "--delete-folders bar --delete-files foo.txt"),
+    (CLI, "badEncoding", "--no-blob-protection --delete-files test.txt"),
+    (CLI, "corruptTreeDupFileName", "--fix-filename-duplicates-preferring tree"),
+    (CLI, "corruptTreeDupFileName", "--fix-filename-duplicates-preferring blob --no-blob-protection"),
+    (CLI, "huge10MBCommitMessage", "--strip-blobs-bigger-than 1K --massive-non-file-objects-sized-up-to 20M"),
+    (LIBRARY, "deep-history.zip", "--delete-files foo --no-blob-protection"),
+    (LIBRARY, "encodings", "--no-blob-protection --replace-text {encodings}"),
+    (LIBRARY, "encodings", "--no-blob-protection --replace-text {regex}"),
+    (LIBRARY, "footers", "--delete-files foo.txt --no-blob-protection"),
+    (LIBRARY, "footers", "--convert-to-git-lfs * --no-blob-protection --strip-blobs-bigger-than 20B"),
+    (LIBRARY, "taleOfTwoBranches", "--delete-files sin"),
+    (LIBRARY, "taleOfTwoBranches", "--strip-biggest-blobs 2 --no-blob-protection"),
+    (LIBRARY, "example", "--convert-to-git-lfs *ero* --no-blob-protection"),
+    (CLI, "example", "--strict-object-checking --strip-blobs-bigger-than 512B"),
+    (CLI, "annotatedTagExample", "--strict-object-checking --strip-blobs-bigger-than 10B --no-blob-protection"),
+    (None, "folder named .git", "--delete-files a --no-blob-protection"),
+    (None, "author without email", "--strict-object-checking --delete-files a --no-blob-protection"),
+]
+
+# Repository, options, the reason that the original gives, and the reason that this port gives.
+REFUSALS = [
+    (CLI, "example", "--nope", "Unknown option --nope", "Unknown option --nope"),
+    (CLI, "example", "one", "Unknown argument", "Unknown argument"),
+    (CLI, "example", "-b 1K -b 2K", "Unknown option -b", "Option -b is given more than once"),
+    (CLI, "example", "-B x", "expects a number", "expects a number"),
+    (CLI, "example", "-b 12", "Size unit is missing", "Size unit is missing"),
+    (CLI, "example", "-D a/b", "Can only match on filename", "Can only match on filename"),
+    (CLI, "example", "-D {{a --no-blob-protection", "Missing '}", "missing '}'"),
+    (CLI, "example", "--convert-to-git-lfs {{a --no-blob-protection", "Missing '}", "missing '}'"),
+    (CLI, "example", "--fix-filename-duplicates-preferring x", "should be 'tree' or 'blob'", "should be 'tree' or 'blob'"),
+    (CLI, "example", "-bi {bad_ids}", "Invalid id: nope", "'nope' in "),
+    (CLI, "example", "-rt {bad_regex} --no-blob-protection", "Unclosed group", "Can't use the regular expression '(a'"),
+    (CLI, "example", "-rt {bad_group} --no-blob-protection", "No group 2", "Illegal group reference"),
+    (CLI, "example", "-rt {not_utf8}", "--replace-text failed", "is not UTF-8 text"),
+    (CLI, "example", "", "Please specify tasks", "Please specify tasks"),
+    (CLI, "example", "-D a -p nothere", "Couldn't find 'nothere'", "Couldn't find 'nothere'"),
+    (None, "no repository", "-D a", "is not a valid Git repository", "is not a valid Git repository"),
+    (None, "no refs", "-D a --no-blob-protection", "Can't find any refs", "Can't find any refs"),
+    (None, "folder named .git", "-D a --no-blob-protection --strict-object-checking", "invalid name '.git'", "the name '.git' is not permitted"),
+]
+
+
+def output_of(command):
+    return subprocess.run(command, capture_output=True, text=True, errors="replace").stdout
+
+
+def normal(text, folder):
+    text = text.replace(str(folder.resolve()), "DIR").replace(str(folder), "DIR")
+    text = re.sub(r"\d{4}-\d\d-\d\d/\d\d-\d\d-\d\d", "TIME", text)
+    text = re.sub(r"completed in [\d,]+ ms", "completed", text)
+    text = re.sub(r"^bfg 1\..*", "bfg VERSION", text, flags=re.M)
+    # The original adds blobs of equal size only once to this total.
+    text = re.sub(r"\(unpacked\)=\d+", "(unpacked)=TOTAL", text)
+    # The original prints the members of a set in no fixed order.
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    return "\n".join(sorted(" | ".join(", ".join(sorted(cell.split(", "))) for cell in line.split(" | ")) for line in lines))
+
+
+def make_repo(repo, name):
+    repo.mkdir()
+    if name == "no repository":
+        return
+    subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
+    if name == "no refs":
+        return
+
+    def add(kind, raw):
+        # Git refuses to write some of these objects without `--literally`.
+        command = ["git", "-C", str(repo), "hash-object", "-t", kind, "-w", "--stdin", "--literally"]
+        return subprocess.run(command, input=raw, capture_output=True, check=True).stdout.decode().strip()
+
+    blob = bytes.fromhex(add("blob", b"text"))
+    folder = bytes.fromhex(add("tree", b"100644 b\0" + blob))
+    folder_name = b".git" if name == "folder named .git" else b"c"
+    tree = add("tree", b"40000 " + folder_name + b"\0" + folder + b"100644 a\0" + blob)
+    email = b"" if name == "author without email" else b" <a>"
+    commit = add("commit", b"tree " + tree.encode() + b"\nauthor A" + email + b" 1 +0000\ncommitter A <a> 1 +0000\n\nm\n")
+    subprocess.run(["git", "-C", str(repo), "update-ref", "refs/heads/main", commit], check=True)
+    subprocess.run(["git", "-C", str(repo), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+
+
+def prepare(source, name, folder):
+    repo = folder / "r.git"
+    if source:
+        with zipfile.ZipFile(source / (name if name.endswith(".zip") else f"{name}.git.zip")) as z:
+            z.extractall(repo)
+    else:
+        make_repo(repo, name)
+    for file, text in FILES.items():
+        (folder / file).write_text(text, errors="surrogateescape")
+    return repo
+
+
+def run_on(program, options, repo):
+    paths = {name: repo.parent / name for name in FILES}
+    return subprocess.run([*program, *(o.format(**paths) for o in options.split()), str(repo)], capture_output=True, text=True, errors="replace")
+
+
+def observe(program, source, name, options, folder):
+    repo = prepare(source, name, folder)
+    run = run_on(program, options, repo)
+    seen = {
+        "refs": output_of(["git", "-C", str(repo), "show-ref", "--head"]),
+        "history": output_of(["git", "-C", str(repo), "log", "--all", "--format=raw", "--stat"]),
+        "output": normal(run.stdout, folder),
+    }
+    for report in sorted(folder.glob("r.git.bfg-report/*/*/**/*")):
+        if report.is_file() and report.name != "cache-stats.txt":
+            seen[report.name] = "\n".join(sorted(report.read_text(errors="replace").splitlines()))
+    for stored in sorted(repo.glob("lfs/objects/*/*/*")):
+        seen[stored.name] = str(stored.stat().st_size)
+    return seen, run
+
+
+def compare(case):
+    source, name, options = case
+    # Each program has its own folder, so they can run at the same time.
+    with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+        java_job = PAIRS.submit(observe, JAVA, source, name, options, Path(a))
+        blood, blood_run = observe([BINARY], source, name, options, Path(b))
+        java, java_run = java_job.result()
+    problems = []
+    for key in sorted(java.keys() | blood.keys()):
+        if java.get(key) != blood.get(key):
+            lines = difflib.unified_diff(java.get(key, "").splitlines(), blood.get(key, "").splitlines(), f"java {key}", f"blood {key}", lineterm="", n=0)
+            problems += [line[:200] for line in list(lines)[:14]]
+    if problems:
+        problems += [f"java stderr: {java_run.stderr[-300:]!r}", f"blood stderr: {blood_run.stderr[-300:]!r}"]
+    changed = "object ids were changed" in java["output"]
+    return f"{name} {options}", changed, problems
+
+
+def refuse(case):
+    source, name, options, java_reason, blood_reason = case
+    problems = []
+    for program, reason in ((JAVA, java_reason), ([BINARY], blood_reason)):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = prepare(source, name, Path(folder))
+            refs = output_of(["git", "-C", str(repo), "show-ref", "--head"])
+            run = run_on(program, options, repo)
+            if reason not in run.stdout + run.stderr:
+                problems.append(f"{program[0]} does not say {reason!r}: {run.stderr[:1500]!r}")
+            if output_of(["git", "-C", str(repo), "show-ref", "--head"]) != refs:
+                problems.append(f"{program[0]} changed a ref")
+    if run.returncode != 1:
+        problems.append(f"the exit code of the port is {run.returncode}")
+    return f"refuses {name} {options}", True, problems
+
+
+if __name__ == "__main__":
+    JAVA = ["java", "-Dfile.encoding=UTF-8", "-jar", str(Path(sys.argv[1]).resolve())]
+    BINARY = str(Path(sys.argv[2] if len(sys.argv) > 2 else ROOT / "bfg-blood/bfg").resolve())
+    with ThreadPoolExecutor(4) as pool, ThreadPoolExecutor(4) as PAIRS:
+        results = [*pool.map(compare, CASES), *pool.map(refuse, REFUSALS)]
+    for title, changed, problems in results:
+        print("FAIL" if problems else "ok  ", title, "" if changed else "(no change in either)")
+        for line in problems:
+            print("       ", line)
+    failed = sum(bool(p) for _, _, p in results)
+    print(f"{len(results) - failed} of {len(results)} cases are equal")
+    sys.exit(failed > 0)
